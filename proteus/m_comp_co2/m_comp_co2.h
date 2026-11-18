@@ -2921,19 +2921,56 @@ inline void exteriorNumericalFlux2(const double &bc_flux, proteus_csr_index_t ro
     // closure changes nothing away from rock interfaces.  Built for the current
     // iterate and the old time level.  1D prototype:
     // test/m_comp_co2/verification/rock_interface_1d/column_1d.py.
+    //
+    // Slab average (capillary-gravity equilibrium inside the control volume,
+    // column_1d.py --ve).  pi_i is the capillary pressure at the node's
+    // elevation; inside rock r's part of the control volume p_c(zeta) = pi_i +
+    // drho g zeta, zeta <= 0 the height below the node (parts above the node
+    // keep p_c = pi_i).  With zeta_q the nVE equal-area heights of that part
+    // (node_ve_zeta, filled below in the node_iface loop),
+    //   S_r    = (1 - S_wr,r) mean_q [1 - S_e,r(pi + drho g zeta_q)],
+    //   k_rn,r = mean_q k_rn(S_e,q),  k_rw,r = mean_q k_rw(S_e,q),
+    //   p_c,r  = pc_r(S_e,r(pi))   (the node-elevation value, as before),
+    // drho g = (rho_a M_a - rho_g M_g) |g| from the node's flash, held fixed in
+    // d/dpi (its p-dependence is the brine compressibility).  The flux loops
+    // read k_r and p_c from this cache instead of evaluating them from S_r.
+    // node_ve marks the nodes that use it: flagged in node_ve_zeta when this
+    // closure ran (two or more rocks, not on a Dirichlet / seepage face, where
+    // the boundary loops evaluate k_r from S_r).
     const int per_rock = args.scalar<int>("per_rock_closure");
     proteus::pyarray<double> &node_rock_W = args.array<double>("node_rock_W");   // [node][rock]
     const int nRock = args.scalar<int>("nRockTypes");
+    proteus::pyarray<double> &node_ve_zeta = args.array<double>("node_ve_zeta"); // [node][rock * nVE + q], flag last
+    const int node_ve_ready = args.scalar<int>("node_ve_ready");
+    const int ncol_ve = static_cast<int>(node_ve_zeta.shape()[1]);
+    const int nVE     = (ncol_ve - 1) / nRock;
+    double g_mag = 0.0;
+    for (int I = 0; I < nSpace; I++) g_mag += gravity.data()[I] * gravity.data()[I];
+    g_mag = std::sqrt(g_mag);
     std::vector<char>   node_multi;
     std::vector<double> node_W;                         // W_i = sum_r W_ir
     std::vector<double> rS, rS_dp, rS_dz;               // [node * nRock + rock], current
     std::vector<double> rS_o, rS_dz_o;                  // old time level
+    std::vector<char>   node_ve;                        // slab average used at this node
+    std::vector<char>   ve_dir;                         // node on a Dirichlet / seepage face
+    // Slab-averaged k_rn, k_rw (krn_end applied by the flux loops) and p_c with
+    // d/dp, d/dz; old level: values and d/dz (lagged graph viscosity).
+    std::vector<double> rKn, rKn_dp, rKn_dz, rKw, rKw_dp, rKw_dz, rPc, rPc_dp, rPc_dz;
+    std::vector<double> rKn_o, rKn_dz_o, rKw_o, rKw_dz_o, rPc_o, rPc_dz_o;
     if (per_rock) {
       node_multi.assign(numDOFs_n, 0);
       node_W.assign(numDOFs_n, 0.0);
       rS.assign(numDOFs_n * nRock, 0.0);  rS_dp.assign(numDOFs_n * nRock, 0.0);
       rS_dz.assign(numDOFs_n * nRock, 0.0);
       rS_o.assign(numDOFs_n * nRock, 0.0);  rS_dz_o.assign(numDOFs_n * nRock, 0.0);
+      node_ve.assign(numDOFs_n, 0);
+      ve_dir.assign(numDOFs_n, 0);
+      rKn.assign(numDOFs_n * nRock, 0.0);  rKn_dp.assign(numDOFs_n * nRock, 0.0);  rKn_dz.assign(numDOFs_n * nRock, 0.0);
+      rKw.assign(numDOFs_n * nRock, 0.0);  rKw_dp.assign(numDOFs_n * nRock, 0.0);  rKw_dz.assign(numDOFs_n * nRock, 0.0);
+      rPc.assign(numDOFs_n * nRock, 0.0);  rPc_dp.assign(numDOFs_n * nRock, 0.0);  rPc_dz.assign(numDOFs_n * nRock, 0.0);
+      rKn_o.assign(numDOFs_n * nRock, 0.0);  rKn_dz_o.assign(numDOFs_n * nRock, 0.0);
+      rKw_o.assign(numDOFs_n * nRock, 0.0);  rKw_dz_o.assign(numDOFs_n * nRock, 0.0);
+      rPc_o.assign(numDOFs_n * nRock, 0.0);  rPc_dz_o.assign(numDOFs_n * nRock, 0.0);
       for (int i = 0; i < numDOFs_n; i++) {
         const double *Wi = &node_rock_W.data()[i * nRock];
         int n_r = 0;
@@ -2943,6 +2980,14 @@ inline void exteriorNumericalFlux2(const double &bc_flux, proteus_csr_index_t ro
         }
         if (n_r < 2) continue;
         node_multi[i] = 1;
+        // Flag 1 (0 before the samples exist); 0.5 separates the two exact values.
+        node_ve[i] = (node_ve_zeta.data()[i * ncol_ve + nRock * nVE] > 0.5);
+        const double *zq = &node_ve_zeta.data()[i * ncol_ve];   // [rock * nVE + q]
+        double zeta_min = 0.0;                                   // deepest sample, <= 0
+        if (node_ve[i])
+          for (int r = 0; r < nRock; r++)
+            if (Wi[r] > 0.0)
+              for (int q = 0; q < nVE; q++) zeta_min = fmin(zeta_min, zq[r * nVE + q]);
         // Bracket for pi: gas first enters the coarsest rock at its p_d; above
         // the largest pc(S_e = 0) every rock is at its S_e = 0 cap.
         double pi_lo = 1.0e300, pi_hi = 0.0;
@@ -2959,7 +3004,17 @@ inline void exteriorNumericalFlux2(const double &bc_flux, proteus_csr_index_t ro
           ::m_comp_co2::flash::FlashState f =
               ::m_comp_co2::flash::flashPZ(p_i, z_i, T_C_member, m_NaCl_member, ::m_comp_co2::flash::EPS_Z, immiscible_member);
           const double target = node_W[i] * f.S_g;
-          // H(pi) = sum_r W_ir S_r(pi) - W_i S_g and dH/dpi; S_r = (1 - S_wr,r)(1 - S_e,r).
+          // drho g of the slab average; the deepest sample reaches every rock's
+          // S_e = 0 cap only at pi_top = pi_hi + drho g |zeta_min|.
+          double dgr = 0.0;
+          if (node_ve[i]) {
+            const double Mg_v = f.Y*::m_comp_co2::eos::M_CO2_KG + (1.0-f.Y)*::m_comp_co2::eos::M_H2O_KG;
+            const double Ma_v = f.X*::m_comp_co2::eos::M_CO2_KG + (1.0-f.X)*::m_comp_co2::eos::M_H2O_KG;
+            dgr = fmax(f.rho_a * Ma_v - f.rho_g * Mg_v, 0.0) * g_mag;
+          }
+          const double pi_top = pi_hi - dgr * zeta_min;
+          // H(pi) = sum_r W_ir S_r(pi) - W_i S_g and dH/dpi; S_r = (1 - S_wr,r)(1 - S_e,r),
+          // S_e,r the slab mean at node_ve nodes.
           auto H = [&](const double pi, double &dH) {
             double s = 0.0;
             dH = 0.0;
@@ -2967,7 +3022,17 @@ inline void exteriorNumericalFlux2(const double &bc_flux, proteus_csr_index_t ro
               if (Wi[r] <= 0.0) continue;
               const double om = thetaSR.data()[r] / (thetaR.data()[r] + thetaSR.data()[r]);
               double Se, dSe;
-              proteus::m_comp_co2::psk::bc_Se_from_pc(pi, alpha.data()[r], n.data()[r], bc_Se_min.data()[r], Se, dSe);
+              if (node_ve[i]) {
+                Se = 0.0;  dSe = 0.0;
+                for (int q = 0; q < nVE; q++) {
+                  double Se_q, dSe_q;
+                  proteus::m_comp_co2::psk::bc_Se_from_pc(pi + dgr * zq[r * nVE + q], alpha.data()[r], n.data()[r], bc_Se_min.data()[r], Se_q, dSe_q);
+                  Se += Se_q;  dSe += dSe_q;
+                }
+                Se /= nVE;  dSe /= nVE;
+              } else {
+                proteus::m_comp_co2::psk::bc_Se_from_pc(pi, alpha.data()[r], n.data()[r], bc_Se_min.data()[r], Se, dSe);
+              }
               s  += Wi[r] * om * (1.0 - Se);
               dH -= Wi[r] * om * dSe;
             }
@@ -2977,12 +3042,12 @@ inline void exteriorNumericalFlux2(const double &bc_flux, proteus_csr_index_t ro
           bool capped = false;
           if (target <= 0.0) {
             pi = pi_lo;                         // single-phase node: every S_r = 0
-          } else if (H(pi_hi, dH) < 0.0) {
+          } else if (H(pi_top, dH) < 0.0) {
             capped = true;                      // branch (d): beyond every rock's S_e = 0
           } else {
             // Safeguarded Newton from the low end of the bracket; bisection
             // whenever the step leaves it.  1e-15 relative resolves S_r to roundoff.
-            double a = pi_lo, b = pi_hi;
+            double a = pi_lo, b = pi_top;
             for (int it = 0; it < 200; it++) {
               const double h = H(pi, dH);
               if (h < 0.0) a = pi; else b = pi;
@@ -3000,12 +3065,22 @@ inline void exteriorNumericalFlux2(const double &bc_flux, proteus_csr_index_t ro
             if (capped) {
               // The kernel clamps S_e at 0, so this excess changes no k_r or
               // p_c; spread it uniformly so sum_r W_ir S_r = W_i S_g still holds.
-              double h_hi = H(pi_hi, dH);
+              double h_hi = H(pi_top, dH);
               S_r = om - h_hi / node_W[i];
               dS_dp = f.dS_g_dp;  dS_dz = f.dS_g_dz;
             } else {
               double Se, dSe;
-              proteus::m_comp_co2::psk::bc_Se_from_pc(pi, alpha.data()[r], n.data()[r], bc_Se_min.data()[r], Se, dSe);
+              if (node_ve[i]) {
+                Se = 0.0;  dSe = 0.0;
+                for (int q = 0; q < nVE; q++) {
+                  double Se_q, dSe_q;
+                  proteus::m_comp_co2::psk::bc_Se_from_pc(pi + dgr * zq[r * nVE + q], alpha.data()[r], n.data()[r], bc_Se_min.data()[r], Se_q, dSe_q);
+                  Se += Se_q;  dSe += dSe_q;
+                }
+                Se /= nVE;  dSe /= nVE;
+              } else {
+                proteus::m_comp_co2::psk::bc_Se_from_pc(pi, alpha.data()[r], n.data()[r], bc_Se_min.data()[r], Se, dSe);
+              }
               S_r = (target <= 0.0) ? 0.0 : om * (1.0 - Se);
               // dpi/d(p,z) = W_i dS_g/d(p,z) / dH/dpi; with dH = 0 (flat at the
               // root, measure zero) fall back to the average's derivative.
@@ -3021,6 +3096,48 @@ inline void exteriorNumericalFlux2(const double &bc_flux, proteus_csr_index_t ro
             }
             if (lvl == 0) { rS[o] = S_r; rS_dp[o] = dS_dp; rS_dz[o] = dS_dz; }
             else          { rS_o[o] = S_r; rS_dz_o[o] = dS_dz; }
+            if (node_ve[i]) {
+              // Slab-mean k_rn, k_rw and node-elevation p_c, with d/dpi; times
+              // dpi/d(p,z) = W_i dS_g/d(p,z) / dH/dpi (0 where pi is not moved:
+              // single phase, capped, or dH = 0, where every sample has dS_e = 0).
+              const double Se_trap_r = 1.0 - S_gr.data()[r] / om;   // gas-only residual trapping
+              double krn_v = 0.0, dkrn_v = 0.0, krw_v = 0.0, dkrw_v = 0.0, pc_v = 0.0, dpc_v = 0.0;
+              double thW_v, DthW_v, dk_v, dpc_dSe_v, d2pc_v;
+              if (capped) {
+                // every sample beyond the S_e = 0 cap, as the vertex block's S_e = 0 clamp
+                proteus::m_comp_co2::psk::bc_kr_nonwetting_from_Se(0.0, alpha.data()[r], n.data()[r], krn_v, dk_v, Se_trap_r);
+                proteus::m_comp_co2::psk::bc_wetting_from_Se(0.0, alpha.data()[r], n.data()[r], thetaR.data()[r], thetaSR.data()[r], thW_v, DthW_v, krw_v, dk_v);
+                proteus::m_comp_co2::psk::bc_pc_from_Se(0.0, alpha.data()[r], n.data()[r], bc_Se_min.data()[r], pc_v, dpc_dSe_v, d2pc_v);
+              } else {
+                for (int q = 0; q < nVE; q++) {
+                  double Se_q, dSe_q, kn_q, dkn_q, kw_q, dkw_q;
+                  proteus::m_comp_co2::psk::bc_Se_from_pc(pi + dgr * zq[r * nVE + q], alpha.data()[r], n.data()[r], bc_Se_min.data()[r], Se_q, dSe_q);
+                  proteus::m_comp_co2::psk::bc_kr_nonwetting_from_Se(Se_q, alpha.data()[r], n.data()[r], kn_q, dkn_q, Se_trap_r);
+                  proteus::m_comp_co2::psk::bc_wetting_from_Se(Se_q, alpha.data()[r], n.data()[r], thetaR.data()[r], thetaSR.data()[r], thW_v, DthW_v, kw_q, dkw_q);
+                  krn_v += kn_q;  dkrn_v += dkn_q * dSe_q;
+                  krw_v += kw_q;  dkrw_v += dkw_q * dSe_q;
+                }
+                krn_v /= nVE;  dkrn_v /= nVE;  krw_v /= nVE;  dkrw_v /= nVE;
+                double Se0, dSe0;
+                proteus::m_comp_co2::psk::bc_Se_from_pc(pi, alpha.data()[r], n.data()[r], bc_Se_min.data()[r], Se0, dSe0);
+                proteus::m_comp_co2::psk::bc_pc_from_Se(Se0, alpha.data()[r], n.data()[r], bc_Se_min.data()[r], pc_v, dpc_dSe_v, d2pc_v);
+                dpc_v = dpc_dSe_v * dSe0;
+              }
+              double dpi_dp = 0.0, dpi_dz = 0.0;
+              if (!capped && target > 0.0 && dH > 0.0) {
+                dpi_dp = node_W[i] * f.dS_g_dp / dH;
+                dpi_dz = node_W[i] * f.dS_g_dz / dH;
+              }
+              if (lvl == 0) {
+                rKn[o] = krn_v;  rKn_dp[o] = dkrn_v * dpi_dp;  rKn_dz[o] = dkrn_v * dpi_dz;
+                rKw[o] = krw_v;  rKw_dp[o] = dkrw_v * dpi_dp;  rKw_dz[o] = dkrw_v * dpi_dz;
+                rPc[o] = pc_v;   rPc_dp[o] = dpc_v * dpi_dp;   rPc_dz[o] = dpc_v * dpi_dz;
+              } else {
+                rKn_o[o] = krn_v;  rKn_dz_o[o] = dkrn_v * dpi_dz;
+                rKw_o[o] = krw_v;  rKw_dz_o[o] = dkrw_v * dpi_dz;
+                rPc_o[o] = pc_v;   rPc_dz_o[o] = dpc_v * dpi_dz;
+              }
+            }
           }
         }
       }
@@ -3710,6 +3827,10 @@ inline void exteriorNumericalFlux2(const double &bc_flux, proteus_csr_index_t ro
             const proteus_index_t o = gv * nRock + mat_b0;
             Sgb0 = rS[o];  dSgb0_dp = rS_dp[o];  dSgb0_dz = rS_dz[o];
           }
+          // This loop and the comp-1 one evaluate k_r from S_r on these faces,
+          // so their nodes keep the uniform closure (slab samples, node_iface loop).
+          if (isSeepageFace.data()[ebNE] || isDOFBoundary_u.data()[ebNE_kb] || isDOFBoundary_n.data()[ebNE_kb])
+            ve_dir[gv] = 1;
         }
         const double Sab0 = 1.0 - Sgb0;
         const double Se_rawb0 = (Sab0 - S_wr_b0)/one_m_Sr_b0;
@@ -4307,12 +4428,128 @@ inline void exteriorNumericalFlux2(const double &bc_flux, proteus_csr_index_t ro
     std::vector<int> node_iface(numDOFs_n, 0);
     {
       std::vector<int> node_mat0(numDOFs_n, -1);
+      // Slab samples of the per-rock closure, gathered once (node_ve_ready = 0;
+      // m_comp_co2.py then copies the owners' rows onto ghost nodes, whose
+      // element star is incomplete).  Rock r's part of element e at vertex a is
+      // the barycentric dual {lambda_a >= lambda_b}, measure |e| / (d + 1) = the
+      // lumped weight of node_rock_W in any dimension: the union of the d! flag
+      // sub-simplices (x_a, midpoint of a b_1, centroid of a b_1 b_2, ...,
+      // centroid of e), each |e| / (d + 1)!.  Each flag is sampled at the
+      // centroids of its L-fold barycentric subdivision ((d + 1)!^L
+      // equal-volume pieces), L the smallest with d! (d + 1)!^L >= nVE samples
+      // per element vertex: 1D L = 6 (the 64 midpoints of the half element =
+      // column_1d.py), 2D L = 2 (72), 3D L = 1 (144).  zeta is affine on a flag,
+      // so a sample is the barycentric combination of the flag vertices' zeta.
+      const bool ve_fill = per_rock && !node_ve_ready;
+      const int  nV = nSpace + 1;
+      int fact_v = 1, nRef = 0;
+      std::vector<double> ve_ref;                       // [sample][barycentric]
+      std::vector<std::vector<std::pair<double, double> > > ve_samp;   // (zeta, weight) per (node, rock)
+      double vol_ref = 0.0;
+      if (ve_fill) {
+        if (nDOF_mesh_trial_element != nV || nDOF_trial_element != nV)
+          throw std::runtime_error("m_comp_co2: per_rock_closure slab samples need P1 on affine simplices");
+        int fact_d = 1;
+        for (int k = 2; k <= nSpace; k++) fact_d *= k;
+        for (int k = 2; k <= nV; k++)     fact_v *= k;
+        int ve_L = 0;
+        for (long cnt = fact_d; cnt < nVE; cnt *= fact_v) ve_L++;
+        std::vector<double> sub(nV * nV, 0.0);          // [simplex][vertex][barycentric]
+        for (int k = 0; k < nV; k++) sub[k * nV + k] = 1.0;
+        for (int lev = 0; lev < ve_L; lev++) {
+          std::vector<double> nsub;
+          for (size_t s = 0; s < sub.size() / (nV * nV); s++) {
+            int perm[nSpace + 1];
+            for (int k = 0; k < nV; k++) perm[k] = k;
+            do {                                        // vertex k = mean of perm[0..k]
+              for (int k = 0; k < nV; k++)
+                for (int c = 0; c < nV; c++) {
+                  double v = 0.0;
+                  for (int m = 0; m <= k; m++) v += sub[(s * nV + perm[m]) * nV + c];
+                  nsub.push_back(v / (k + 1));
+                }
+            } while (std::next_permutation(perm, perm + nV));
+          }
+          sub.swap(nsub);
+        }
+        nRef = static_cast<int>(sub.size()) / (nV * nV);
+        ve_ref.assign(nRef * nV, 0.0);
+        for (int s = 0; s < nRef; s++)
+          for (int c = 0; c < nV; c++)
+            for (int k = 0; k < nV; k++) ve_ref[s * nV + c] += sub[(s * nV + k) * nV + c] / nV;
+        ve_samp.resize(static_cast<size_t>(numDOFs_n) * nRock);
+        for (int k = 0; k < nQuadraturePoints_element; k++) vol_ref += dV_ref.data()[k];
+      }
       for (proteus_index_t eN = 0; eN < nElements_global; eN++) {
         const int mat_eN_if = elementMaterialTypes.data()[eN];
+        double w_s = 0.0, elev[nSpace + 1];
+        if (ve_fill) {
+          double jac_v[nSpace * nSpace], jacDet_v, jacInv_v[nSpace * nSpace], x_v, y_v, z_v;
+          ck.calculateMapping_element(eN, 0, mesh_dof.data(), mesh_l2g.data(), mesh_trial_ref.data(), mesh_grad_trial_ref.data(),
+                                      jac_v, jacDet_v, jacInv_v, x_v, y_v, z_v);
+          w_s = std::fabs(jacDet_v) * vol_ref / (fact_v * nRef);   // one sample of one flag
+          for (int b = 0; b < nV; b++) {                // height -g.x / |g| (0 without gravity)
+            const proteus_index_t nb = mesh_l2g.data()[eN * nDOF_mesh_trial_element + b];
+            elev[b] = 0.0;
+            for (int I = 0; I < nSpace; I++)
+              if (g_mag > 0.0) elev[b] -= gravity.data()[I] * mesh_dof.data()[nb * 3 + I] / g_mag;
+          }
+        }
         for (int a = 0; a < nDOF_trial_element; a++) {
           const proteus_index_t gN = u_l2g.data()[eN * nDOF_trial_element + a];
           if (node_mat0[gN] < 0)            node_mat0[gN] = mat_eN_if;
           else if (node_mat0[gN] != mat_eN_if) node_iface[gN] = 1;
+          if (ve_fill && node_multi[gN]) {
+            std::vector<std::pair<double, double> > &S = ve_samp[static_cast<size_t>(gN) * nRock + mat_eN_if];
+            int oth[nSpace + 1], no = 0;
+            for (int b = 0; b < nV; b++) if (b != a) oth[no++] = b;
+            do {
+              double zf[nSpace + 1], acc = 0.0;         // zeta at the flag vertices
+              zf[0] = 0.0;
+              for (int k = 1; k < nV; k++) {
+                acc += elev[oth[k - 1]] - elev[a];
+                zf[k] = acc / (k + 1);
+              }
+              for (int s = 0; s < nRef; s++) {
+                double zs = 0.0;
+                for (int k = 0; k < nV; k++) zs += ve_ref[s * nV + k] * zf[k];
+                S.push_back(std::make_pair(fmin(zs, 0.0), w_s));
+              }
+            } while (std::next_permutation(oth, oth + nSpace));
+          }
+        }
+      }
+      if (ve_fill) {
+        // nVE midpoint quantiles of each (node, rock) area distribution, from the
+        // top: zeta_q = the height above which a fraction (q + 1/2) / nVE of the
+        // area lies, linear between samples' midpoint cumulative areas.
+        for (int i = 0; i < numDOFs_n; i++) {
+          if (!node_multi[i]) continue;
+          for (int r = 0; r < nRock; r++) {
+            std::vector<std::pair<double, double> > &S = ve_samp[static_cast<size_t>(i) * nRock + r];
+            if (S.empty()) continue;
+            std::sort(S.begin(), S.end(), [](const std::pair<double, double> &x, const std::pair<double, double> &y) { return x.first > y.first; });
+            double Wt = 0.0;
+            for (size_t t = 0; t < S.size(); t++) Wt += S[t].second;
+            double cum = 0.0, c_prev = 0.0, z_prev = S[0].first;
+            size_t t = 0;
+            for (int q = 0; q < nVE; q++) {
+              const double target = (q + 0.5) / nVE;
+              while (t < S.size() && (cum + 0.5 * S[t].second) / Wt < target) {
+                c_prev = (cum + 0.5 * S[t].second) / Wt;  z_prev = S[t].first;
+                cum += S[t].second;
+                t++;
+              }
+              double zeta_q = S.back().first;
+              if (t < S.size()) {
+                const double c_t = (cum + 0.5 * S[t].second) / Wt;
+                zeta_q = (t == 0 || c_t <= c_prev) ? S[t].first
+                       : z_prev + (S[t].first - z_prev) * (target - c_prev) / (c_t - c_prev);
+              }
+              node_ve_zeta.data()[i * ncol_ve + r * nVE + q] = zeta_q;
+            }
+          }
+          node_ve_zeta.data()[i * ncol_ve + nRock * nVE] = ve_dir[i] ? 0.0 : 1.0;
         }
       }
     }
@@ -4568,6 +4805,28 @@ inline void exteriorNumericalFlux2(const double &bc_flux, proteus_csr_index_t ro
             dlwa_dp_e[a] = f.drho_a_dp*xw*krw + f.rho_a*dxw_dp*krw + f.rho_a*xw*dkrw*dSe_dp;
             dlwa_dz_e[a] = f.drho_a_dz*xw*krw + f.rho_a*dxw_dz*krw + f.rho_a*xw*dkrw*dSe_dz;
           }
+          // Slab-averaged closure: this rock's k_rn, k_rw, p_c at the vertex
+          // from the closure cache, replacing their values from S_r.
+          if (per_rock && node_multi[zN] && node_ve[zN]) {
+            const int o = zN * nRock + mat_eN;
+            const double kn = rKn[o], kn_p = rKn_dp[o], kn_z = rKn_dz[o];
+            const double kw = rKw[o], kw_p = rKw_dp[o], kw_z = rKw_dz[o];
+            pc_e[a] = rPc[o];  dpc_dp_e[a] = rPc_dp[o];  dpc_dz_e[a] = rPc_dz[o];
+            lam_g_e[a]     = cg_eN*f.rho_g*f.Y*kn;
+            dlam_g_dp_e[a] = cg_eN*(f.drho_g_dp*f.Y*kn + f.rho_g*f.dY_dp*kn + f.rho_g*f.Y*kn_p);
+            dlam_g_dz_e[a] = cg_eN*(                     f.rho_g*f.dY_dz*kn + f.rho_g*f.Y*kn_z);
+            lam_a_e[a]     = f.rho_a*f.X*kw;
+            dlam_a_dp_e[a] = f.drho_a_dp*f.X*kw + f.rho_a*f.dX_dp*kw + f.rho_a*f.X*kw_p;
+            dlam_a_dz_e[a] = f.drho_a_dz*f.X*kw + f.rho_a*f.dX_dz*kw + f.rho_a*f.X*kw_z;
+            const double yw=1.0-f.Y, dyw_dp=-f.dY_dp, dyw_dz=-f.dY_dz;
+            const double xw=1.0-f.X, dxw_dp=-f.dX_dp, dxw_dz=-f.dX_dz;
+            lwg_e[a]     = cg_eN*f.rho_g*yw*kn;
+            dlwg_dp_e[a] = cg_eN*(f.drho_g_dp*yw*kn + f.rho_g*dyw_dp*kn + f.rho_g*yw*kn_p);
+            dlwg_dz_e[a] = cg_eN*(                    f.rho_g*dyw_dz*kn + f.rho_g*yw*kn_z);
+            lwa_e[a]     = f.rho_a*xw*kw;
+            dlwa_dp_e[a] = f.drho_a_dp*xw*kw + f.rho_a*dxw_dp*kw + f.rho_a*xw*kw_p;
+            dlwa_dz_e[a] = f.drho_a_dz*xw*kw + f.rho_a*dxw_dz*kw + f.rho_a*xw*kw_z;
+          }
           // --- old time level (frozen; feeds the (1-Theta) part, no derivatives) ---
           const double p_cl_o = fmax(p_a_o, 1.0e2);
           ::m_comp_co2::flash::FlashState fo =
@@ -4603,6 +4862,18 @@ inline void exteriorNumericalFlux2(const double &bc_flux, proteus_csr_index_t ro
           dlg_dz_o[a] = cg_eN*(fo.rho_g*fo.dY_dz*krn_o + fo.rho_g*fo.Y*dkrn_o*dSe_o);
           dla_dz_o[a] = fo.drho_a_dz*fo.X*krw_o + fo.rho_a*fo.dX_dz*krw_o + fo.rho_a*fo.X*dkrw_o*dSe_o;
           dpc_dz_o[a] = dpc_o*dSe_o;
+          if (per_rock && node_multi[zN] && node_ve[zN]) {
+            const int o = zN * nRock + mat_eN;
+            const double kn = rKn_o[o], kn_z = rKn_dz_o[o], kw = rKw_o[o], kw_z = rKw_dz_o[o];
+            pc_old_e[a]    = rPc_o[o];
+            lam_g_old_e[a] = cg_eN*fo.rho_g*fo.Y*kn;
+            lam_a_old_e[a] = fo.rho_a*fo.X*kw;
+            lwg_old_e[a]   = cg_eN*fo.rho_g*(1.0-fo.Y)*kn;
+            lwa_old_e[a]   = fo.rho_a*(1.0-fo.X)*kw;
+            dlg_dz_o[a] = cg_eN*(fo.rho_g*fo.dY_dz*kn + fo.rho_g*fo.Y*kn_z);
+            dla_dz_o[a] = fo.drho_a_dz*fo.X*kw + fo.rho_a*fo.dX_dz*kw + fo.rho_a*fo.X*kw_z;
+            dpc_dz_o[a] = rPc_dz_o[o];
+          }
         }
         // Edge pair flux. tau^e is symmetric and lambda_up picks the same
         // physical upstream node for (i,j) and (j,i), so F^e_ij = -F^e_ji

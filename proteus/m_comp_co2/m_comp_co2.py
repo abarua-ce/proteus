@@ -368,6 +368,10 @@ class Coefficients(proteus.TransportCoefficients.TC_base):
                  # node's per-rock pore volumes W_ir.  Default False -> the
                  # single-S_g nodal flash, unchanged.
                  per_rock_closure=False,
+                 # With per_rock_closure: True -> slab-averaged closure at the
+                 # interface nodes; False -> the uniform closure everywhere
+                 # (the kernel's slab flags are zeroed after the first call).
+                 per_rock_ve=True,
                   ):
         self.VMS=VMS
         if density_model is None:
@@ -564,6 +568,7 @@ class Coefficients(proteus.TransportCoefficients.TC_base):
                 "STABILIZATION_TYPE='Galerkin' or 'EntropyViscosity'."
             )
         self.per_rock_closure = bool(per_rock_closure)
+        self.per_rock_ve = bool(per_rock_ve)
         if self.per_rock_closure and self.STABILIZATION_TYPE != 2:
             raise ValueError(
                 "per_rock_closure=True is implemented in the "
@@ -2504,6 +2509,16 @@ class LevelModel(proteus.Transport.OneLevelTransport):
             w_e = phi_types[elem_mat] * vol / (nd_ + 1)
             for a in range(elem_nodes.shape[1]):
                 np.add.at(self.node_rock_W, (elem_nodes[:, a], elem_mat), w_e)
+        # Slab samples of the per-rock closure, row-major [node, rock * 64 + q]:
+        # 64 equal-weight elevations zeta_q <= 0 (relative to the node, along -g)
+        # of rock r's part of the node's control volume, and in the last column
+        # 1 where the kernel uses the slab average.  Filled by the kernel on the
+        # first residual call (node_ve_ready = 0); getResidual then copies the
+        # owners' rows onto ghost nodes, as for node_rock_W.
+        self.node_ve_zeta = np.zeros((1, 2), 'd')   # placeholder when the closure is off
+        self.node_ve_ready = 0
+        if self.coefficients.per_rock_closure:
+            self.node_ve_zeta = np.zeros((self.node_rock_W.shape[0], self.node_rock_W.shape[1] * 64 + 1), 'd')
         # Any node never visited (shouldn't happen) -> no barrier.
         self.node_pd_min[~np.isfinite(self.node_pd_min)] = 0.0
         self.node_Sn_max[self.node_Sn_max <= 0.0] = 1.0   # default full sat -> no barrier
@@ -3685,6 +3700,8 @@ class LevelModel(proteus.Transport.OneLevelTransport):
         argsDict["per_rock_closure"] = int(self.coefficients.per_rock_closure)
         argsDict["node_rock_W"] = self.node_rock_W
         argsDict["nRockTypes"] = int(self.node_rock_W.shape[1])
+        argsDict["node_ve_zeta"] = self.node_ve_zeta
+        argsDict["node_ve_ready"] = int(self.node_ve_ready)
         argsDict["gas_diag"] = self.gas_diag
         argsDict["gas_budget_node"] = self.gas_budget_node
         ######################################################################################
@@ -3757,6 +3774,20 @@ class LevelModel(proteus.Transport.OneLevelTransport):
         if self.delta_x_ij is None:
             self.delta_x_ij = -np.ones((self.nNonzerosInJacobian*3,),'d')
         self.calculateResidual(argsDict)
+        # Slab samples: the kernel filled node_ve_zeta on this first call; ghost
+        # nodes take the owners' complete rows (one scatter per column, once).
+        if self.coefficients.per_rock_closure and not self.node_ve_ready:
+            _pd = getattr(self.u[1], 'par_dof', None)
+            if _pd is not None:
+                _save = self.u[1].dof.copy()
+                for k in range(self.node_ve_zeta.shape[1]):
+                    self.u[1].dof[:] = self.node_ve_zeta[:, k]
+                    _pd.scatter_forward_insert()
+                    self.node_ve_zeta[:, k] = self.u[1].dof
+                self.u[1].dof[:] = _save
+            if not self.coefficients.per_rock_ve:
+                self.node_ve_zeta[:, -1] = 0.0
+            self.node_ve_ready = 1
         if getattr(self, "_theta_log_count", 0) < 5:
             q_theta = self.q[('theta',0)]
             ebqe_theta = self.ebqe[('theta',0)]
