@@ -17,6 +17,7 @@ from proteus import TimeIntegration
 from proteus.NonlinearSolvers import ExplicitLumpedMassMatrixForRichards
 import proteus.Transport
 import proteus.TransportCoefficients
+import proteus.NumericalFlux
 #from proteus.NonlinearSolvers import Newton
 
 
@@ -263,6 +264,10 @@ class Coefficients(proteus.TransportCoefficients.TC_base):
                  VMS=0.0,
                  SC=0.0,
                  FCT=True,
+                 # 'semi-implicit' (low-order solve, then a limited correction of the
+                 # masses inverted to (p, z)) or 'implicit' (a second Newton solve with
+                 # the limited antidiffusive flux, alpha frozen); FCT_COMPOSITION.md
+                 FCT_TYPE='semi-implicit',
                  num_fct_iter=1,
                  # FOR ENTROPY VISCOSITY
                  cE=1.0,
@@ -583,20 +588,24 @@ class Coefficients(proteus.TransportCoefficients.TC_base):
         self.MONOLITHIC = MONOLITHIC
         #self.STABILIZATION_TYPE = STABILIZATION_TYPE
         self.ENTROPY_TYPE = ENTROPY_TYPE
-        # Capture the user's FCT request. The Proteus framework's
-        # NonlinearSolvers.Newton.solve() has a post-Newton FCT hook
-        #     if self.F.coefficients.FCT == True:
-        #         self.F.FCTStep()
-        #         u[:] = self.F.u[0].dof
-        # that assumes single-component dof storage (u[0].dof IS the full
-        # unknown), which is the Richards-era convention. For our nc=2 model
-        # (comp-0 + comp-1 each sized N), u is 2N and u[0].dof is N, so the
-        # broadcast crashes. We force self.FCT = False so the framework hook
-        # never fires; the C++ FCT pipeline runs inside calculateResidual_
-        # entropy_viscosity via the FCT_n argsDict flag, gated by
-        # _fct_requested below.
+        # FCT (FCT_COMPOSITION.md): semi-implicit composition FCT through the
+        # proteus FCT hook in Newton.solve, as Richards' semi-implicit FCT: after
+        # Newton converges on the low-order (upwind) residual it calls
+        # LevelModel.FCTStep, which corrects the CO2/H2O masses with the limited
+        # aqueous-composition antidiffusion and inverts them to (p, z), then copies
+        # every component back into Newton's unknowns (setFreeDOF).
+        # STABILIZATION_TYPE=2 only, and cE = 0 (the cE z-viscosity has no H2O
+        # counter-flux, so it would break the compatibility the scheme relies on).
         self._fct_requested = bool(FCT)
-        self.FCT = False
+        if self._fct_requested:
+            if self.STABILIZATION_TYPE != 2:
+                raise ValueError("m_comp_co2: FCT=True needs STABILIZATION_TYPE=2")
+            if cE != 0.0:
+                raise ValueError("m_comp_co2: FCT=True needs cE=0 (the cE z-viscosity is not compatible)")
+        self.FCT = self._fct_requested
+        if FCT_TYPE not in ('semi-implicit', 'implicit'):
+            raise ValueError("FCT_TYPE must be 'semi-implicit' or 'implicit', not %r" % (FCT_TYPE,))
+        self.FCT_TYPE = FCT_TYPE
         self.num_fct_iter=num_fct_iter
         self.uL = uL
         self.uR = uR
@@ -846,12 +855,7 @@ class Coefficients(proteus.TransportCoefficients.TC_base):
     
     def postStep(self, t, firstStep=False):
         m = self.model
-        # FCT post-step (gated): only when STAB>0 and FCT was requested.
-        if (m is not None
-                and self.STABILIZATION_TYPE != 0
-                and self._fct_requested
-                and getattr(m, 'limited_solution_n', None) is not None):
-            m.FCTStep(component=1)
+        # (FCT runs inside Newton.solve, LevelModel.FCTStep, not here.)
         # Flux-continuous RT0 projection of the exported coupling velocity.
         # Runs after the flow solve and BEFORE TADR.preStep reads
         # velocity_couple (Sequential_MinModelStep advances flow first), so
@@ -1996,6 +2000,40 @@ class Coefficients(proteus.TransportCoefficients.TC_base):
         
    
         
+class NumericalFlux(proteus.NumericalFlux.Advection_DiagonalUpwind_Diffusion_IIPG_exterior):
+    """Exterior numerical flux that selects the open-boundary flux of m_comp_co2.
+
+    Set ``numericalFluxType = m_comp_co2.NumericalFlux`` in the numerics deck.
+    On faces where p is Dirichlet, both components then get a per-phase
+    two-point flux to the outside state (lumped per face vertex, upwinded like
+    the interior edge flux) instead of the IIPG penalty on p.  The CO2 row
+    follows the comp-1 deck entries with the TADR meaning: ``getDBC_z`` is the
+    composition of inflowing brine, an advective flux set on the face is applied
+    as given (0 = no-flow), ``'outFlow'`` with the flux left None lets CO2 leave
+    and lets CO2-free brine in.  See proteus/m_comp_co2/OPEN_TOP_BOUNDARY.md.
+
+    Subclasses the IIPG flux, so useWeakDirichletConditions stays True and the
+    Dirichlet DOFs stay free.  Like the framework's useWeakDirichletConditions /
+    hasInterior, the choice is a class attribute of the flux type, which the
+    LevelModel reads (False for every other flux class).
+    """
+    twoPointBoundaryFlux = True
+
+    def __init__(self,
+                 vt,
+                 getPointwiseBoundaryConditions,
+                 getAdvectiveFluxBoundaryConditions,
+                 getDiffusiveFluxBoundaryConditions,
+                 getPeriodicBoundaryConditions=None):
+        proteus.NumericalFlux.Advection_DiagonalUpwind_Diffusion_IIPG_exterior.__init__(
+            self,
+            vt,
+            getPointwiseBoundaryConditions,
+            getAdvectiveFluxBoundaryConditions,
+            getDiffusiveFluxBoundaryConditions,
+            getPeriodicBoundaryConditions)
+
+
 class LevelModel(proteus.Transport.OneLevelTransport):
     nCalls=0
     def __init__(self,
@@ -2574,6 +2612,7 @@ class LevelModel(proteus.Transport.OneLevelTransport):
         self.dEV_n                  = None
         self.mLow_n                 = None
         self.gas_budget_node        = None
+        self.boundary_flux_node     = None
         self.mHigh_n                = None
         self.mDotLow_n              = None
         self.fluxMatrix_n           = None
@@ -2582,6 +2621,13 @@ class LevelModel(proteus.Transport.OneLevelTransport):
         self.fluxCorrection_n       = None
         self.limited_solution_n     = None
         self.Rpos_n                 = None
+        # FCT state (FCTStep): implicit FCT phase ('predictor': the low-order solve;
+        # 'final': the second solve with alpha_n frozen), the Newton hook's resolve
+        # request, and the (t, dt) the alpha was computed for.
+        self.fct_phase              = 'predictor'
+        self.fct_resolve            = False
+        self.alpha_n                = None
+        self._fct_alpha_for         = None
         self.Rneg_n                 = None
         self.min_m_bc_n             = None
         self.max_m_bc_n             = None
@@ -2768,288 +2814,115 @@ class LevelModel(proteus.Transport.OneLevelTransport):
         stride = self.stride[ci]
         dest[offset:offset + stride * comp_dof.size:stride] = comp_dof
    
-    def FCTStep(self, component):
-        
+    def _ghost_sync(self, ci, *arrays):
+        """Owner values onto ghost entries of node-indexed arrays (component ci's layout)."""
+        par = getattr(self.u[ci], 'par_dof', None)
+        if par is None:
+            return
+        saved = self.u[ci].dof.copy()
+        for arr in arrays:
+            self.u[ci].dof[:] = arr
+            par.scatter_forward_insert()
+            arr[:] = self.u[ci].dof
+        self.u[ci].dof[:] = saved
+
+    def FCTStep(self):
+        """Composition FCT (FCT_COMPOSITION.md), called by the proteus FCT hook in
+        Newton.solve after each converged solve, as Richards' FCT.
+
+        Newton's last residual evaluation was at the converged state, so mLow_n / mLow
+        (nodal CO2 / H2O masses) and dt_times_fH_minus_fL_n (dt x the antidiffusive
+        aqueous-composition flux per edge) are the limiter's inputs.  Kernel FCTStep
+        pass 1 gives the Zalesak ratios on the composition (and its bounds); after a
+        ghost scatter of the ratios, pass 2:
+
+        - FCT_TYPE='semi-implicit': corrects the masses with the limited flux and
+          inverts them to (p, z) per node; the hook copies them into Newton's unknowns.
+        - FCT_TYPE='implicit': after the low-order solve, exports alpha_ij and asks the
+          hook for a second solve (fct_resolve) of R_L(u) - alpha f(u) with alpha
+          frozen; after that solve, checks the bounds and rearms.
+        """
+        if self.mLow_n is None or self.dt_times_fH_minus_fL_n is None:
+            return
         coef = self.coefficients
-        dt   = self.timeIntegration.dt
+        n_dof = self.u[1].dof.shape[0]
+        n_owned = int(getattr(self.mesh, 'nNodes_owned', n_dof))
+        comm = Comm.get()
+        implicit = coef.FCT_TYPE == 'implicit'
+        if implicit and self.fct_phase == 'final':
+            # after the second solve: bounds of the low-order solve against the result
+            z = self.u[1].dof[:n_owned]
+            excess = np.maximum(np.maximum(z - self.fct_bmax[:n_owned], self.fct_bmin[:n_owned] - z), 0.0)
+            active = self.alpha_n > 0.0
+            self.fct_stats = np.array([
+                comm.globalSum(float(active.sum())),
+                comm.globalMax(float(np.abs(z - self._fct_zL[:n_owned]).max()) if n_owned else 0.0),
+                comm.globalSum(float((excess > 0.0).sum())),
+                comm.globalMax(float(excess.max()) if n_owned else 0.0)])
+            logEvent("m_comp_co2 implicit FCT: %d edge entries with alpha > 0, max |z - z_L| %.3e, "
+                     "%d nodes out of bounds, max bound excess %.3e" % tuple(self.fct_stats), level=1)
+            self.fct_phase = 'predictor'
+            return
+        self._ghost_sync(1, self.mLow_n, self.mLow)
 
-        if component == 0:
-            if self.mLow is None or self.u_dof_old is None:
-                return
-            n_w = self.nFreeDOF_global[0]
-            full_rowptr, full_colind, MassMatrix = self.MC_global.getCSRrepresentation()
-            self._ensure_component0_compact_csr(full_rowptr, full_colind)
-            nnz0 = self.comp0_colind.shape[0]
-            if getattr(self, 'Rpos', None) is None or self.Rpos.shape[0] != n_w:
-                self.Rpos = np.zeros((n_w,), 'd')
-                self.Rneg = np.zeros((n_w,), 'd')
-            if (getattr(self, 'FluxCorrectionMatrix', None) is None
-                    or self.FluxCorrectionMatrix.shape[0] != nnz0):
-                self.FluxCorrectionMatrix = np.zeros((nnz0,), 'd')
-            bc_mask_u = np.ascontiguousarray(self.bc_mask[self.freeDOFToNode_u])
-            _par = getattr(self.u[0], 'par_dof', None)
-            if _par is not None:
-                _saved = self.u[0].dof.copy()
-                for _arr in (self.mLow, self.mDotLow, self.min_m_bc, self.max_m_bc):
-                    self.u[0].dof[:] = _arr
-                    _par.scatter_forward_insert()
-                    _arr[:] = self.u[0].dof
-                self.u[0].dof[:] = _saved
+        def args(pass_):
+            a = cArgumentsDict.ArgumentsDict()
+            a["pass"] = pass_
+            a["numDOFs_n"] = n_dof
+            a["nNodes_owned"] = n_owned
+            a["immiscible"] = int(coef.immiscible)
+            a["T_C"] = coef.T_C
+            a["ML_n"] = self.ML_n
+            a["mLow_n"] = self.mLow_n
+            a["mLow"] = self.mLow
+            a["u_dof"] = self.u[0].dof
+            a["u_dof_n"] = self.u[1].dof
+            a["bc_mask"] = self.bc_mask
+            a["dt_times_fH_minus_fL_n"] = self.dt_times_fH_minus_fL_n
+            a["Rpos_n"] = self.Rpos_n
+            a["Rneg_n"] = self.Rneg_n
+            a["csrRowIndeces_n_DofLoops"] = self.comp1_rowptr
+            a["csrColumnOffsets_n_DofLoops"] = self.comp1_colind
+            return a
 
-            # 2. Pass 1: Zalesak ratios.
-            argsDict = cArgumentsDict.ArgumentsDict()
-            argsDict["component"]                 = 0
-            argsDict["pass"]                      = 1
-            argsDict["numDOFs"]                   = n_w
-            argsDict["dt"]                        = dt
-            argsDict["ML"]                        = self.ML
-            argsDict["mn"]                        = self.mn
-            argsDict["mLow"]                      = self.mLow
-            argsDict["mDotLow"]                   = self.mDotLow
-            argsDict["csrRowIndeces_DofLoops"]    = self.comp0_rowptr
-            argsDict["csrColumnOffsets_DofLoops"] = self.comp0_colind
-            argsDict["csrRowIndeces_Full"]        = full_rowptr
-            argsDict["csrColumnOffsets_Full"]     = full_colind
-            argsDict["MC"]                        = MassMatrix
-            argsDict["dt_times_fH_minus_fL"]      = self.dt_times_dC_minus_dL
-            argsDict["min_m_bc"]                  = self.min_m_bc
-            argsDict["max_m_bc"]                  = self.max_m_bc
-            argsDict["FluxCorrectionMatrix"]      = self.FluxCorrectionMatrix
-            argsDict["Rpos"]                      = self.Rpos
-            argsDict["Rneg"]                      = self.Rneg
-            argsDict["LUMPED_MASS_MATRIX"]        = coef.LUMPED_MASS_MATRIX
-            argsDict["MONOLITHIC"]                = 0
-            argsDict["offset_u"]                  = self.offset[0]
-            argsDict["stride_u"]                  = self.stride[0]
-            self.m_comp_co2.FCTStep(argsDict)
-            _par = getattr(self.u[0], 'par_dof', None)
-            if _par is not None:
-                _saved = self.u[0].dof.copy()
-                for _arr in (self.Rpos, self.Rneg):
-                    self.u[0].dof[:] = _arr
-                    _par.scatter_forward_insert()
-                    _arr[:] = self.u[0].dof
-                self.u[0].dof[:] = _saved
-
-            # 4. Pass 2: apply the limiter -> limited_solution (limited m_w).
-            limited_solution = np.zeros((n_w,), 'd')
-            argsDict = cArgumentsDict.ArgumentsDict()
-            argsDict["component"]                 = 0
-            argsDict["pass"]                      = 2
-            argsDict["bc_mask"]                   = bc_mask_u
-            argsDict["numDOFs"]                   = n_w
-            argsDict["dt"]                        = dt
-            argsDict["ML"]                        = self.ML
-            argsDict["mn"]                        = self.mn
-            argsDict["mLow"]                      = self.mLow
-            argsDict["csrRowIndeces_DofLoops"]    = self.comp0_rowptr
-            argsDict["csrColumnOffsets_DofLoops"] = self.comp0_colind
-            argsDict["csrRowIndeces_Full"]        = full_rowptr
-            argsDict["csrColumnOffsets_Full"]     = full_colind
-            argsDict["MC"]                        = MassMatrix
-            argsDict["FluxCorrectionMatrix"]      = self.FluxCorrectionMatrix
-            argsDict["Rpos"]                      = self.Rpos
-            argsDict["Rneg"]                      = self.Rneg
-            argsDict["fluxCorrection"]            = self.fluxCorrection
-            argsDict["limited_solution"]          = limited_solution
-            argsDict["LUMPED_MASS_MATRIX"]        = coef.LUMPED_MASS_MATRIX
-            argsDict["MONOLITHIC"]                = 0
-            argsDict["offset_u"]                  = self.offset[0]
-            argsDict["stride_u"]                  = self.stride[0]
-            self.m_comp_co2.FCTStep(argsDict)
-
-            # 5. invert m_w -> p_w. Uses the already-limited S_n in u[1].dof
-            #    (postStep calls FCTStep(component=1) before FCTStep(component=0)).
-            p_w_lim = np.zeros((n_w,), 'd')
-            argsDict = cArgumentsDict.ArgumentsDict()
-            argsDict["a_rowptr"]             = coef.sdInfo[(0, 0)][0]
-            argsDict["a_colind"]             = coef.sdInfo[(0, 0)][1]
-            argsDict["rho"]                  = coef.rho
-            argsDict["rho_n"]                = coef.rho_n
-            argsDict["p_ref_n"]              = coef.p_ref_n
-            argsDict["immiscible"]           = int(coef.immiscible)
-            argsDict["T_C"]                  = coef.T_C
-            argsDict["beta"]                 = coef.beta
-            argsDict["gravity"]              = coef.gravity
-            argsDict["alpha"]                = coef.vgm_alpha_types
-            argsDict["n"]                    = coef.vgm_n_types
-            argsDict["thetaR"]               = coef.thetaR_types
-            argsDict["thetaSR"]              = coef.thetaSR_types
-            argsDict["KWs"]                  = coef.Ksw_types
-            argsDict["krn_end"]              = coef.krn_end_types
-            argsDict["S_gr"]                 = coef.S_gr_types
-            argsDict["bc_Se_min"]            = coef.bc_Se_min_types
-            argsDict["mu_n"]                 = coef.mu_n
-            argsDict["elementMaterialTypes"] = self.mesh.elementMaterialTypes
-            argsDict["freeDOFMaterialTypes"] = self.freeDOFMaterialTypes
-            argsDict["numDOFs"]              = n_w
-            argsDict["limited_solution"]     = limited_solution
-            argsDict["u_dof"]                = p_w_lim
-            argsDict["u_dof_n"]              = self.u[1].dof
-            argsDict["USE_NEWTON_INVERT"]    = 0
-            argsDict["PSK_TYPE"]             = coef.PSK_TYPE
-            argsDict["COMPONENT"]            = 0
-            self.m_comp_co2.invert(argsDict)
-            _par = getattr(self.u[0], 'par_dof', None)
-            if _par is not None:
-                self.u[0].dof[:] = p_w_lim
-                _par.scatter_forward_insert()
-                p_w_lim[:] = self.u[0].dof
-            self.u[0].dof[:]  = p_w_lim
-            self.u_dof_old[:] = p_w_lim
-            self._scatter_component_to_timeintegration(0)
-
-        elif component == 1:
-            if self.limited_solution_n is None or self.u_dof_n_old is None:
-                return
-            n_dof = self.u[1].dof.shape[0]
-            _par = getattr(self.u[1], 'par_dof', None)
-            if _par is not None:
-                _saved = self.u[1].dof.copy()
-                for _arr in (self.mLow_n, self.mDotLow_n, self.min_m_bc_n, self.max_m_bc_n):
-                    self.u[1].dof[:] = _arr
-                    _par.scatter_forward_insert()
-                    _arr[:] = self.u[1].dof
-                self.u[1].dof[:] = _saved
-
-            # 2. Pass 1: Zalesak ratios.
-            argsDict = cArgumentsDict.ArgumentsDict()
-            argsDict["component"]                 = 1
-            argsDict["pass"]                      = 1
-            argsDict["numDOFs_n"]                 = n_dof
-            argsDict["dt"]                        = dt
-            argsDict["ML_n"]                      = self.ML_n
-            argsDict["MC_n"]                      = self.MC_n
-            argsDict["mLow_n"]                    = self.mLow_n
-            argsDict["mDotLow_n"]                 = self.mDotLow_n
-            argsDict["dt_times_fH_minus_fL_n"]    = self.dt_times_fH_minus_fL_n
-            argsDict["min_m_bc_n"]                = self.min_m_bc_n
-            argsDict["max_m_bc_n"]                = self.max_m_bc_n
-            argsDict["FluxCorrectionMatrix_n"]    = self.FluxCorrectionMatrix_n
-            argsDict["Rpos_n"]                    = self.Rpos_n
-            argsDict["Rneg_n"]                    = self.Rneg_n
-            argsDict["csrRowIndeces_n_DofLoops"]  = self.comp1_rowptr
-            argsDict["csrColumnOffsets_n_DofLoops"] = self.comp1_colind
-            argsDict["LUMPED_MASS_MATRIX"]        = coef.LUMPED_MASS_MATRIX
-            self.m_comp_co2.FCTStep(argsDict)
-
-            _par = getattr(self.u[1], 'par_dof', None)
-            if _par is not None:
-                _saved = self.u[1].dof.copy()
-                for _arr in (self.Rpos_n, self.Rneg_n):
-                    self.u[1].dof[:] = _arr
-                    _par.scatter_forward_insert()
-                    _arr[:] = self.u[1].dof
-                self.u[1].dof[:] = _saved
-            argsDict = cArgumentsDict.ArgumentsDict()
-            argsDict["component"]                 = 1
-            argsDict["pass"]                      = 2
-            argsDict["numDOFs_n"]                 = n_dof
-            argsDict["dt"]                        = dt
-            argsDict["ML_n"]                      = self.ML_n
-            argsDict["mLow_n"]                    = self.mLow_n
-            argsDict["FluxCorrectionMatrix_n"]    = self.FluxCorrectionMatrix_n
-            argsDict["Rpos_n"]                    = self.Rpos_n
-            argsDict["Rneg_n"]                    = self.Rneg_n
-            argsDict["fluxCorrection_n"]          = self.fluxCorrection_n
-            argsDict["limited_solution_n"]        = self.limited_solution_n
-            argsDict["bc_mask_n"]                 = self.bc_mask_n
-            argsDict["csrRowIndeces_n_DofLoops"]  = self.comp1_rowptr
-            argsDict["csrColumnOffsets_n_DofLoops"] = self.comp1_colind
-            self.m_comp_co2.FCTStep(argsDict)
-
-            # 5. invert m_n -> S_n.
-            S_n_lim = np.zeros_like(self.u[1].dof)
-            argsDict = cArgumentsDict.ArgumentsDict()
-            argsDict["a_rowptr"]             = coef.sdInfo[(0, 0)][0]
-            argsDict["a_colind"]             = coef.sdInfo[(0, 0)][1]
-            argsDict["rho"]                  = coef.rho
-            argsDict["rho_n"]                = coef.rho_n
-            argsDict["p_ref_n"]              = coef.p_ref_n
-            argsDict["immiscible"]           = int(coef.immiscible)
-            argsDict["T_C"]                  = coef.T_C
-            argsDict["beta"]                 = coef.beta
-            argsDict["gravity"]              = coef.gravity
-            argsDict["alpha"]                = coef.vgm_alpha_types
-            argsDict["n"]                    = coef.vgm_n_types
-            argsDict["thetaR"]               = coef.thetaR_types
-            argsDict["thetaSR"]              = coef.thetaSR_types
-            argsDict["KWs"]                  = coef.Ksw_types
-            argsDict["krn_end"]              = coef.krn_end_types
-            argsDict["S_gr"]                 = coef.S_gr_types
-            argsDict["bc_Se_min"]            = coef.bc_Se_min_types
-            argsDict["mu_n"]                 = coef.mu_n
-            argsDict["elementMaterialTypes"] = self.mesh.elementMaterialTypes
-            argsDict["freeDOFMaterialTypes"] = self.freeDOFMaterialTypes
-            argsDict["numDOFs"]              = n_dof
-            argsDict["limited_solution"]     = self.limited_solution_n
-            argsDict["u_dof"]                = S_n_lim
-            argsDict["USE_NEWTON_INVERT"]    = 0
-            argsDict["PSK_TYPE"]             = coef.PSK_TYPE
-            argsDict["COMPONENT"]            = 1
-            self.m_comp_co2.invert(argsDict)
-
-            _par = getattr(self.u[1], 'par_dof', None)
-            if _par is not None:
-                self.u[1].dof[:] = S_n_lim
-                _par.scatter_forward_insert()
-                S_n_lim[:] = self.u[1].dof
-            self.u[1].dof[:]    = S_n_lim
-            self.u_dof_n_old[:] = S_n_lim
-            self._scatter_component_to_timeintegration(1)
-
-
-    def kth_FCT_step(self):
-        #import pdb
-        #pdb.set_trace()
-        full_rowptr, full_colind, MassMatrix = self.MC_global.getCSRrepresentation()
-        self._ensure_component0_compact_csr(full_rowptr, full_colind)
-        rowptr = self.comp0_rowptr
-        colind = self.comp0_colind
-        compact_mass = MassMatrix[self.comp0_full_offsets]
-        limitedFlux = np.zeros(self.comp0_full_offsets.shape[0])
-        limited_solution = np.zeros((self.nFreeDOF_global[0],),'d')
-        #limited_solution[:] = self.timeIntegration.u_dof_stage[0][self.timeIntegration.lstage]
-        fromFreeToGlobal=0 #direction copying
-        cfemIntegrals.copyBetweenFreeUnknownsAndGlobalUnknowns(fromFreeToGlobal,
-                                                               self.offset[0],
-                                                               self.stride[0],
-                                                               self.dirichletConditions[0].global2freeGlobal_global_dofs,
-                                                               self.dirichletConditions[0].global2freeGlobal_free_dofs,
-                                                               limited_solution,
-                                                               self.timeintegration.u_dof_stage[0][self.timeIntegration.lstage])
-                                                               #self.timeintegration.u_dof_stage[0][self.timeIntegration.lstage])
-
-
-        self.m_comp_co2.kth_FCT_step(
-            self.timeIntegration.dt,
-            self.coefficients.num_fct_iter,
-            self.comp0_full_offsets.shape[0],
-            self.nFreeDOF_global[0],
-            compact_mass,
-            self.ML,  # Lumped mass matrix
-            self.u_dof_old,
-            limited_solution,
-            self.mDotLow,
-            self.mLow,
-            self.dLow,
-            self.fluxMatrix,
-            limitedFlux,
-            rowptr,
-            colind)
-        #import pdb
-        #pdb.set_trace()
-
-        self._scatter_component_to_timeintegration(0)
-        #self.u[0].dof[:] = limited_solution
-        fromFreeToGlobal=1 #direction copying
-        cfemIntegrals.copyBetweenFreeUnknownsAndGlobalUnknowns(fromFreeToGlobal,
-                                                               self.offset[0],
-                                                               self.stride[0],
-                                                               self.dirichletConditions[0].global2freeGlobal_global_dofs,
-                                                               self.dirichletConditions[0].global2freeGlobal_free_dofs,
-                                                               self.u[0].dof,
-                                                               limited_solution)
+        pL = self.u[0].dof.copy()   # the low-order pressure (Newton's next initial guess)
+        a = args(1)
+        a["fct_bmin"] = self.fct_bmin
+        a["fct_bmax"] = self.fct_bmax
+        self.m_comp_co2.FCTStep(a)
+        self._ghost_sync(1, self.Rpos_n, self.Rneg_n)
+        if implicit:
+            a = args(2)
+            a["mode"] = 1
+            a["alpha_n"] = self.alpha_n
+            self.m_comp_co2.FCTStep(a)
+            self._fct_zL = self.u[1].dof.copy()
+            self._fct_alpha_for = (self.timeIntegration.t, self.timeIntegration.dt)
+            self.fct_phase = 'final'
+            self.fct_resolve = True    # the hook runs the second solve from (p^L, z^L)
+            return
+        p_fct = np.zeros((n_dof,), 'd')
+        z_fct = np.zeros((n_dof,), 'd')
+        stats = np.zeros((4,), 'd')
+        a = args(2)
+        a["mode"] = 0
+        a["p_fct"] = p_fct
+        a["z_fct"] = z_fct
+        a["fct_stats"] = stats
+        self.m_comp_co2.FCTStep(a)
+        self._ghost_sync(0, p_fct)
+        self._ghost_sync(1, z_fct, self.mLow_n, self.mLow)
+        self.u[0].dof[:] = p_fct
+        self.u[1].dof[:] = z_fct
+        # The corrected p moved only to keep the corrected masses on the EOS (dissolved
+        # CO2 swells nearly incompressible brine, ~2e4 Pa per 1e-5 in X); one solve
+        # relaxes it.  The next Newton solve starts from p^L instead (getResidual).
+        self._fct_guess_p = pL
+        self._fct_guess_pending = True
+        self.fct_stats = np.array([comm.globalSum(stats[0]), comm.globalMax(stats[1]),
+                                   comm.globalMax(stats[2]), comm.globalMax(stats[3])])
+        logEvent("m_comp_co2 FCT: %d nodes corrected, max |dz| %.3e, max |dp| %.3e Pa, "
+                 "max bound excess %.3e" % tuple(self.fct_stats), level=1)
     def calculateCoefficients(self):
         pass
     def calculateElementResidual(self):
@@ -3061,6 +2934,17 @@ class LevelModel(proteus.Transport.OneLevelTransport):
         """
         Calculate the element residuals and add in to the global residual
         """
+        # FCT: the first residual after a corrected step (Newton's first iterate,
+        # or the step controller's predictor) starts from that step's low-order
+        # pressure p^L rather than the corrected p, which differs from it only by
+        # the EOS jump of FCTStep.  u is the solver's vector, so this sets Newton's
+        # initial guess.  The step's stored state (u_dof_old, the archive) is the
+        # corrected one, so the old masses and conservation are unchanged.
+        if getattr(self, '_fct_guess_pending', False):
+            self._fct_guess_pending = False
+            self.setUnknowns(u)
+            self.u[0].dof[:] = self._fct_guess_p
+            self.setFreeDOF(u)
         # FD-Jacobian probe support: stash the global free-DOF vector this
         # residual is being evaluated at, so getJacobian can re-evaluate the
         # residual at u +/- eps*e_j and compare to the assembled tangent.
@@ -3090,6 +2974,8 @@ class LevelModel(proteus.Transport.OneLevelTransport):
             # consumed by FCTStep_n_pass1.
             self.dt_times_fH_minus_fL_n  = np.zeros((nnz_n_,), 'd')
             self.FluxCorrectionMatrix_n  = np.zeros((nnz_n_,), 'd')
+            # implicit FCT: alpha_ij of the second solve (comp-1 compact graph)
+            self.alpha_n                 = np.zeros((nnz_n_,), 'd')
         if self.mLow_n is None or self.mLow_n.shape[0] != n_n_:
             self.mLow_n             = np.zeros((n_n_,), 'd')
             # Per-node gas-residual budget, 6 slots term-major (numDOFs_n each):
@@ -3097,12 +2983,18 @@ class LevelModel(proteus.Transport.OneLevelTransport):
             # Filled by calculateResidual_entropy_viscosity; summed over owned
             # nodes + MPI-reduced in _log_mass_balance ([gas budget] line).
             self.gas_budget_node    = np.zeros((6 * n_n_,), 'd')
+            # Per-node open-boundary fluxes (two-point flux on p-Dirichlet faces):
+            # [0, n) CO2, [n, 2n) H2O, positive into the domain.
+            self.boundary_flux_node = np.zeros((2 * n_n_,), 'd')
             self.mHigh_n            = np.zeros((n_n_,), 'd')
             self.mDotLow_n          = np.zeros((n_n_,), 'd')
             self.fluxCorrection_n   = np.zeros((n_n_,), 'd')
             self.limited_solution_n = np.zeros((n_n_,), 'd')
             self.Rpos_n             = np.zeros((n_n_,), 'd')
             self.Rneg_n             = np.zeros((n_n_,), 'd')
+            # FCT bounds on the composition (FCTStep pass 1), per node
+            self.fct_bmin           = np.zeros((n_n_,), 'd')
+            self.fct_bmax           = np.zeros((n_n_,), 'd')
             self.min_m_bc_n = np.ones((n_n_,), 'd') *  1.0e10
             self.max_m_bc_n = np.ones((n_n_,), 'd') * -1.0e10
             self.bc_mask_n  = np.ones((n_n_,), 'd')
@@ -3357,6 +3249,11 @@ class LevelModel(proteus.Transport.OneLevelTransport):
         for t,g in list(self.fluxBoundaryConditionsObjectsDict[0].advectiveFluxBoundaryConditionsDict.items()):
             self.ebqe[('advectiveFlux_bc',0)][t[0],t[1]] = g(self.ebqe[('x')][t[0],t[1]],self.timeIntegration.t)
             self.ebqe[('advectiveFlux_bc_flag',0)][t[0],t[1]] = 1
+        # comp-1 (CO2) advective flux set on a face (0 = no-flow); None leaves it
+        # to the open-boundary flux on p-Dirichlet faces.
+        for t,g in list(self.fluxBoundaryConditionsObjectsDict[1].advectiveFluxBoundaryConditionsDict.items()):
+            self.ebqe[('advectiveFlux_bc',1)][t[0],t[1]] = g(self.ebqe[('x')][t[0],t[1]],self.timeIntegration.t)
+            self.ebqe[('advectiveFlux_bc_flag',1)][t[0],t[1]] = 1
         # for t,g in self.fluxBoundaryConditionsObjectsDict[0].diffusiveFluxBoundaryConditionsDict.iteritems():
         #     self.ebqe[('diffusiveFlux_bc',0)][t[0],t[1]] = g(self.ebqe[('x')][t[0],t[1]],self.timeIntegration.t)
         #     self.ebqe[('diffusiveFlux_bc_flag',0)][t[0],t[1]] = 1
@@ -3602,6 +3499,13 @@ class LevelModel(proteus.Transport.OneLevelTransport):
         argsDict["ebqe_bc_u_n_ext"] = self.numericalFlux.ebqe[('u',1)]
         argsDict["isFluxBoundary_u"] = self.ebqe[('advectiveFlux_bc_flag',0)]
         argsDict["ebqe_bc_flux_ext"] = self.ebqe[('advectiveFlux_bc',0)]
+        # Open p-Dirichlet boundary: the two-point flux is selected by the
+        # numerical-flux class (numericalFluxType = m_comp_co2.NumericalFlux);
+        # the comp-1 advective-flux flags/values tell the CO2 row what to do there.
+        argsDict["twoPointBoundaryFlux"] = int(getattr(self.numericalFlux, 'twoPointBoundaryFlux', False))
+        argsDict["isAdvectiveFluxBoundary_n"] = self.ebqe[('advectiveFlux_bc_flag',1)]
+        argsDict["ebqe_bc_advectiveFlux_n_ext"] = self.ebqe[('advectiveFlux_bc',1)]
+        argsDict["boundary_flux_node"] = self.boundary_flux_node
         argsDict["ebqe_phi"] = self.ebqe[('u',0)]
         argsDict["epsFact"] = 0.0
         #argsDict["ebqe_x"] = self.ebqe['x']
@@ -3655,11 +3559,17 @@ class LevelModel(proteus.Transport.OneLevelTransport):
         # only has its (0,0) block assembled, so it cannot be used here.
         argsDict["ML_n"]                        = self.ML_n
         argsDict["MC_n"]                        = self.MC_n
-        # FCT activation: maps the user's original Coefficients(FCT=True)
-        # request to the C++ gate. coefficients.FCT itself is forced False
-        # to bypass the framework's single-component post-Newton hook (see
-        # Coefficients.__init__ comment near self._fct_requested).
+        # FCT: the residual fills the limiter's antidiffusive fluxes
+        # (dt_times_fH_minus_fL_n) and masses (mLow_n, mLow); see FCTStep.
         argsDict["FCT_n"]                       = int(bool(self.coefficients._fct_requested))
+        # Implicit FCT: the second solve of a step adds alpha_ij f_ij(u).  A phase left
+        # at 'final' by a failed second solve is reset when the step is retried (new t or dt).
+        _impl = self.coefficients._fct_requested and self.coefficients.FCT_TYPE == 'implicit'
+        if (_impl and self.fct_phase == 'final'
+                and self._fct_alpha_for != (self.timeIntegration.t, self.timeIntegration.dt)):
+            self.fct_phase = 'predictor'
+        argsDict["fct_stage"]                   = 2 if (_impl and self.fct_phase == 'final') else 0
+        argsDict["alpha_n"]                     = self.alpha_n
         # S_n bounds for the comp-1 entropy / smoothness sensor.
         # Material 0 used as the fallback when materials are heterogeneous.
         # S_n in [0, 1 - S_wr] with S_wr = thetaR/(thetaR+thetaSR).
@@ -4165,6 +4075,13 @@ class LevelModel(proteus.Transport.OneLevelTransport):
         argsDict["ebqe_bc_u_n_ext"] = self.numericalFlux.ebqe[('u',1)]
         argsDict["isFluxBoundary_u"] = self.ebqe[('advectiveFlux_bc_flag',0)]
         argsDict["ebqe_bc_flux_ext"] = self.ebqe[('advectiveFlux_bc',0)]
+        # Open p-Dirichlet boundary: the two-point flux is selected by the
+        # numerical-flux class (numericalFluxType = m_comp_co2.NumericalFlux);
+        # the comp-1 advective-flux flags/values tell the CO2 row what to do there.
+        argsDict["twoPointBoundaryFlux"] = int(getattr(self.numericalFlux, 'twoPointBoundaryFlux', False))
+        argsDict["isAdvectiveFluxBoundary_n"] = self.ebqe[('advectiveFlux_bc_flag',1)]
+        argsDict["ebqe_bc_advectiveFlux_n_ext"] = self.ebqe[('advectiveFlux_bc',1)]
+        argsDict["boundary_flux_node"] = self.boundary_flux_node
         argsDict["ebqe_phi"] = self.ebqe[('u',0)]
         argsDict["epsFact"] = 0.0
         argsDict["ebqe_u"] = self.ebqe[('u',0)]
