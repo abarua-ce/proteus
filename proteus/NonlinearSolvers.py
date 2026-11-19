@@ -884,7 +884,10 @@ class Newton(NonlinearSolver):
                 else:
                     logEvent("FCT Step After Newton")
                     self.F.FCTStep()
-                    u[:] = self.F.u[0].dof
+                    # every component's (free) dofs, so models with several
+                    # components (m_comp_co2) work too; one component with no
+                    # strong Dirichlet DOFs: the same as u[:] = self.F.u[0].dof
+                    self.F.setFreeDOF(u)
                     # Implicit FCT (Richards FCT_TYPE='implicit'): the FCT step limited the
                     # fluxes of the predictor just computed and needs one more solve, the
                     # low-order problem with the corrected datum, from the same initial guess.
