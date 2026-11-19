@@ -2368,6 +2368,10 @@ class LevelModel(proteus.Transport.OneLevelTransport):
         # MC_a only ever has its (0,0) block assembled, so FCTStep_n's
         # consistency term needs this dedicated comp-1 mass matrix instead.
         self.MC_n = None
+        # Lumped mass of comp 1.  The Dirichlet p DOFs stay free (see the
+        # freeGlobal == l2g guard), so comp-0 free DOF i is node i and the two
+        # components share ONE lumped mass: ML_n is self.ML.
+        self.ML_n = None
         self.cterm_global = None
         self.cterm_transpose_global = None
         # dL_global and dC_global are not the full matrices but just the CSR arrays containing the non zero entries
@@ -2525,6 +2529,17 @@ class LevelModel(proteus.Transport.OneLevelTransport):
         # comp-0 free-DOF -> rock region, via the SAME per-node rock map (NOT
         # boundary flags).  global_dof is the mesh node index for the C0P1
         # wetting space, so it indexes nodeMaterialTypes_n directly.
+        # The STAB=2 kernel indexes r_l2g by element-local node (H2O scatter) and
+        # the zip below pairs freeGlobal[eN,k] with l2g[eN,k].  Both need every
+        # DOF to stay free: with strong Dirichlet DOF sets
+        # (useWeakDirichletConditions=False) proteus compacts freeGlobal per
+        # element and the two no longer line up.
+        if not np.array_equal(np.asarray(self.l2g[0]['freeGlobal']),
+                              np.asarray(self.u[0].femSpace.dofMap.l2g)):
+            raise RuntimeError(
+                "m_comp_co2 needs the Dirichlet DOFs kept free (freeGlobal == l2g); "
+                "use a numerical flux with useWeakDirichletConditions=True, e.g. "
+                "Advection_DiagonalUpwind_Diffusion_IIPG_exterior.")
         free_l2g = np.asarray(self.l2g[0]['freeGlobal']).ravel()
         dof_l2g = np.asarray(self.u[0].femSpace.dofMap.l2g).ravel()
         for free_dof, global_dof in zip(free_l2g, dof_l2g):
@@ -2552,6 +2567,8 @@ class LevelModel(proteus.Transport.OneLevelTransport):
         # comp-1 EV pipeline (mirrors the comp-0 compact CSR pattern).
         self.comp1_rowptr       = None
         self.comp1_colind       = None
+        self.comp1_full_nn = self.comp1_full_nw = None
+        self.comp1_full_wn = self.comp1_full_ww = None
         # Component-1 EV edge/DOF buffers (lazy-allocated on first use).
         self.dLow_n                 = None
         self.dEV_n                  = None
@@ -2709,6 +2726,33 @@ class LevelModel(proteus.Transport.OneLevelTransport):
             rowptr_n[i_n + 1] = len(colind_n)
         self.comp1_rowptr       = rowptr_n
         self.comp1_colind       = np.asarray(colind_n, dtype=CSR_INDEX_DTYPE)
+        # Full-matrix offsets of the four (row component, column component)
+        # blocks along this graph, for the STAB=2 DOF-graph loop:
+        #   nn: R_CO2(i) / z_j,  nw: R_CO2(i) / p_j,  wn: R_H2O(i) / z_j,  ww: R_H2O(i) / p_j.
+        # Node i is both the comp-1 DOF and the comp-0 free DOF (the Dirichlet
+        # DOFs stay free; see the freeGlobal == l2g guard).
+        offset_u = self.offset[0]
+        stride_u = self.stride[0]
+        full_nn, full_nw, full_wn, full_ww = [], [], [], []
+        for i_n in range(n_n):
+            row_n = offset_n + stride_n * i_n
+            row_u = offset_u + stride_u * i_n
+            cols_n = {full_colind[o]: o for o in range(full_rowptr[row_n], full_rowptr[row_n + 1])}
+            cols_u = {full_colind[o]: o for o in range(full_rowptr[row_u], full_rowptr[row_u + 1])}
+            for off in range(rowptr_n[i_n], rowptr_n[i_n + 1]):
+                j_n = colind_n[off]
+                full_nn.append(cols_n.get(offset_n + stride_n * j_n, -1))
+                full_nw.append(cols_n.get(offset_u + stride_u * j_n, -1))
+                full_wn.append(cols_u.get(offset_n + stride_n * j_n, -1))
+                full_ww.append(cols_u.get(offset_u + stride_u * j_n, -1))
+        self.comp1_full_nn = np.asarray(full_nn, dtype=CSR_INDEX_DTYPE)
+        self.comp1_full_nw = np.asarray(full_nw, dtype=CSR_INDEX_DTYPE)
+        self.comp1_full_wn = np.asarray(full_wn, dtype=CSR_INDEX_DTYPE)
+        self.comp1_full_ww = np.asarray(full_ww, dtype=CSR_INDEX_DTYPE)
+        if min(a.min() for a in (self.comp1_full_nn, self.comp1_full_nw,
+                                 self.comp1_full_wn, self.comp1_full_ww)) < 0:
+            raise RuntimeError("m_comp_co2: the Jacobian sparsity lacks a (p, z) "
+                               "coupling entry on the comp-1 DOF graph.")
 
     def _ensure_component1_compact_csr(self, full_rowptr, full_colind):
         if (self.comp1_rowptr is None or
@@ -2874,7 +2918,7 @@ class LevelModel(proteus.Transport.OneLevelTransport):
             argsDict["pass"]                      = 1
             argsDict["numDOFs_n"]                 = n_dof
             argsDict["dt"]                        = dt
-            argsDict["ML_n"]                      = self.ML
+            argsDict["ML_n"]                      = self.ML_n
             argsDict["MC_n"]                      = self.MC_n
             argsDict["mLow_n"]                    = self.mLow_n
             argsDict["mDotLow_n"]                 = self.mDotLow_n
@@ -2902,7 +2946,7 @@ class LevelModel(proteus.Transport.OneLevelTransport):
             argsDict["pass"]                      = 2
             argsDict["numDOFs_n"]                 = n_dof
             argsDict["dt"]                        = dt
-            argsDict["ML_n"]                      = self.ML
+            argsDict["ML_n"]                      = self.ML_n
             argsDict["mLow_n"]                    = self.mLow_n
             argsDict["FluxCorrectionMatrix_n"]    = self.FluxCorrectionMatrix_n
             argsDict["Rpos_n"]                    = self.Rpos_n
@@ -3192,6 +3236,7 @@ class LevelModel(proteus.Transport.OneLevelTransport):
                             if self.comp1_colind[off] == j_n:
                                 self.MC_n[off] += elementMassMatrix[eN, i, j]
                                 break
+            self.ML_n = self.ML
             # the trace-equals-volume assertion was nc=1 +
             # serial-only; with nc=2 the rowptr spans both blocks and the
             # row-sum no longer matches the per-rank mesh.volume directly.
@@ -3586,6 +3631,12 @@ class LevelModel(proteus.Transport.OneLevelTransport):
         argsDict["NNZ_n"]                       = int(self.comp1_colind.shape[0])
         argsDict["csrRowIndeces_n_DofLoops"]    = self.comp1_rowptr
         argsDict["csrColumnOffsets_n_DofLoops"] = self.comp1_colind
+        # Full-matrix offsets of the (CO2|H2O row, z|p column) blocks along the
+        # comp-1 graph, for the DOF-graph flux loop.
+        argsDict["csrFull_n_n_DofLoops"]        = self.comp1_full_nn
+        argsDict["csrFull_n_w_DofLoops"]        = self.comp1_full_nw
+        argsDict["csrFull_w_n_DofLoops"]        = self.comp1_full_wn
+        argsDict["csrFull_w_w_DofLoops"]        = self.comp1_full_ww
         argsDict["dLow_n"]                     = self.dLow_n
         argsDict["dEV_n"]                       = self.dEV_n
         argsDict["fluxMatrix_n"]                = self.fluxMatrix_n
@@ -3598,11 +3649,11 @@ class LevelModel(proteus.Transport.OneLevelTransport):
         argsDict["fluxCorrection_n"]            = self.fluxCorrection_n
         argsDict["limited_solution_n"]          = self.limited_solution_n
         argsDict["bc_mask_n"]                   = self.bc_mask_n
-        # ML_n aliases the comp-0 lumped mass (purely geometric; both
-        # components share the FE space). MC_n is the DEDICATED comp-1
+        # ML_n is self.ML, the one lumped mass of both components (the residual
+        # kernel builds its own copy and does not read this). MC_n is the DEDICATED comp-1
         # consistent mass matrix, indexed by the comp-1 compact CSR -- MC_a
         # only has its (0,0) block assembled, so it cannot be used here.
-        argsDict["ML_n"]                        = self.ML
+        argsDict["ML_n"]                        = self.ML_n
         argsDict["MC_n"]                        = self.MC_n
         # FCT activation: maps the user's original Coefficients(FCT=True)
         # request to the C++ gate. coefficients.FCT itself is forced False

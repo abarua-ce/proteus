@@ -189,106 +189,111 @@ public:
   }
 
   // ---------------------------------------------------------------------------
-  // Component-1 (CO2) per-node closure -- the symmetric analog of
-  // evaluateCoefficients_from_Se for the gas/CO2 equation.  Where the comp-0
-  // evaluator returns the wetting accumulation + tensor (a,f,kr), this returns
-  // the flash+psk PRIMITIVES that BOTH compositional CO2 flux forms are built
-  // from, all with analytic d/d{p,z}:
-  //   * QP / tensor form  (calculateResidual STAB=0, calculateJacobian):
-  //       F_1 = rho_g*Y*u_g + rho_a*X*u_a,
-  //       u_a = -(krw*KWs)(grad p - rho_a_mass g),
-  //       u_g = -(krn*KWs/mu_n)(grad p + pcp*grad S_a - rho_g_mass g).
-  //   * edge / scalar-mobility form  (calculateResidual_entropy_viscosity P2):
-  //       F_1 = tau*lam_g_up*gate*dPhi_g + tau*lam_a_up*dPhi_a,
-  //       lam_g = (1/mu_n)*rho_g*Y*krn,  lam_a = rho_a*X*krw.
-  // Conventions match the verified inline kernels: krn already carries krn_end
-  // (so the edge mobility uses cg = 1/mu_n); krw is the bare wetting relperm;
-  // KWs = K/mu_w is applied by the caller; gas molar density rho_g is treated
-  // as z-independent in rho_g_mass (drho_g/dz ~ 0, as in eftest / P2).
-  // Primary vars u_w = p [Pa], u_n = z [-]; PSK_TYPE_member / T_C_member /
-  // m_NaCl_member are read from the class state (set at every entry point).
-  // FD-verified standalone in comp1_closure_test.cpp; the lam/pc/rgm/ram values
-  // match the eftest-verified CO2 closure (COMP_CO2=true) to round-off.
-  struct Comp1Closure {
-    double S_g, dS_g_dp, dS_g_dz;        // flash gas saturation (gate + grad S_a)
-    double N, m, dm_dp, dm_dz;           // total molar density N; accumulation m_1 = phi*N*z
-    double krw, dkrw_dp, dkrw_dz;        // wetting relperm (aqueous Darcy)
-    double krn, dkrn_dp, dkrn_dz;        // nonwetting relperm * krn_end (gas Darcy)
-    double pc, dpc_dp, dpc_dz, pcp;      // capillary pressure; pcp = dp_c/dS_a (QP cross term)
-    double rho_g, rho_a, Y, X;           // flash phase props (QP weights)
-    double drho_g_dp, drho_g_dz, drho_a_dp, drho_a_dz;
-    double dY_dp, dY_dz, dX_dp, dX_dz;
-    double rgm, drgm_dp, drgm_dz;        // rho_g_mass = rho_g * Mbar_g  (gravity)
-    double ram, dram_dp, dram_dz;        // rho_a_mass = rho_a * Mbar_a  (gravity)
-    double lam_g, dlam_g_dp, dlam_g_dz;  // gas molar mobility (1/mu_n)*rho_g*Y*krn (edge)
-    double lam_a, dlam_a_dp, dlam_a_dz;  // aqueous molar mobility rho_a*X*krw     (edge)
+  // Two-component closure at one vertex for ONE rock -- the compositional
+  // analog of evaluateCoefficients_from_Se, used by the STAB=2 edge loop for
+  // the current iterate and for the old time level (whose p-derivatives are
+  // not used).  Flash + PSK + the molar mobilities of BOTH components, all
+  // with analytic d/d{p,z}:
+  //   S   = this rock's gas saturation: the flash S_g, or the per-rock closure's
+  //         S_r at a multi-rock node (rock_S = true).
+  //   Se  = (1 - S - S_wr)/(1 - S_wr), clipped to [0,1] with zero derivative.
+  //   k_rn (S_gr trapping via Se_trap), k_rw, p_c from PSK_TYPE_member; with
+  //   ve = true the slab-averaged k_rn, k_rw, p_c of the closure cache replace them.
+  //   CO2: lam_g = cg*rho_g*Y*k_rn,      lam_a = rho_a*X*k_rw
+  //   H2O: lwg   = cg*rho_g*(1-Y)*k_rn,  lwa   = rho_a*(1-X)*k_rw
+  //   cg = krn_end/mu_n;  rgm, ram = gas / aqueous mass densities (gravity).
+  // Positivity as z -> 0 (CO2 mobilities only; H2O is untouched).  The
+  // eps-smoothed flash gives X = z - eps^2/(4 Xeq) ~ z - 3.6e-8 in brine, so
+  // X < 0 below z ~ 3.6e-8 (and is frozen below Z_MIN), and it leaves a phantom
+  // S_g ~ 5e-5 at z = 0.  lam_a uses max(X,0) and lam_g is scaled by
+  // s = min(1, max(z,0)/Z_POS), so no CO2 leaves a node as z -> 0.
+  // Z_POS = 1e-6 is below the FF background z = 1e-5.
+  struct NodeClosure {
+    double S_g, dS_g_dp, dS_g_dz;
+    double pc, dpc_dp, dpc_dz;
+    double rgm, drgm_dp, drgm_dz;
+    double ram, dram_dp, dram_dz;
+    double lam_g, dlam_g_dp, dlam_g_dz;   // CO2 in the gas phase
+    double lam_a, dlam_a_dp, dlam_a_dz;   // CO2 in the aqueous phase
+    double lwg, dlwg_dp, dlwg_dz;         // H2O in the gas phase
+    double lwa, dlwa_dp, dlwa_dz;         // H2O in the aqueous phase
   };
 
-  inline Comp1Closure evaluateCoefficients_comp1(const double alpha, const double n_vg, const double bc_Se_min,
-                                                 const double thetaR, const double thetaSR,
-                                                 const double krn_end, const double mu_n,
-                                                 const double u_w, const double u_n)
+  inline NodeClosure evaluateNodeClosure(const double alpha, const double n_vg,
+                                         const double thetaR, const double thetaSR,
+                                         const double bc_Se_min, const double Se_trap,
+                                         const double cg,
+                                         const double p, const double z,
+                                         const bool rock_S, const double S_r,
+                                         const double dS_r_dp, const double dS_r_dz,
+                                         const bool ve,
+                                         const double kn_ve, const double kn_ve_dp, const double kn_ve_dz,
+                                         const double kw_ve, const double kw_ve_dp, const double kw_ve_dz,
+                                         const double pc_ve, const double pc_ve_dp, const double pc_ve_dz)
   {
-    Comp1Closure o;
-    const double phi      = thetaR + thetaSR;                    // == thetaS
+    NodeClosure c;
+    const double phi      = thetaR + thetaSR;
     const double S_wr     = thetaR / phi;
     const double one_m_Sr = 1.0 - S_wr;
-    const double cg       = 1.0 / mu_n;                          // krn_end folded into krn below
     const double dMm      = ::m_comp_co2::eos::M_CO2_KG - ::m_comp_co2::eos::M_H2O_KG;
-    const double p_cl     = fmax(u_w, 1.0e2);
     ::m_comp_co2::flash::FlashState f =
-        ::m_comp_co2::flash::flashPZ(p_cl, u_n, T_C_member, m_NaCl_member, ::m_comp_co2::flash::EPS_Z, immiscible_member);
-    o.S_g = f.S_g; o.dS_g_dp = f.dS_g_dp; o.dS_g_dz = f.dS_g_dz;
-    o.rho_g = f.rho_g; o.rho_a = f.rho_a; o.Y = f.Y; o.X = f.X;
-    o.drho_g_dp = f.drho_g_dp; o.drho_g_dz = f.drho_g_dz;
-    o.drho_a_dp = f.drho_a_dp; o.drho_a_dz = f.drho_a_dz;
-    o.dY_dp = f.dY_dp; o.dY_dz = f.dY_dz; o.dX_dp = f.dX_dp; o.dX_dz = f.dX_dz;
-    // accumulation m_1 = phi*N*z, N = rho_g*S_g + rho_a*S_a.
-    const double Sa    = 1.0 - f.S_g;
-    o.N = f.rho_g*f.S_g + f.rho_a*Sa;
-    const double dN_dp = f.drho_g_dp*f.S_g + f.rho_g*f.dS_g_dp + f.drho_a_dp*Sa - f.rho_a*f.dS_g_dp;
-    const double dN_dz = f.drho_g_dz*f.S_g + f.rho_g*f.dS_g_dz + f.drho_a_dz*Sa - f.rho_a*f.dS_g_dz;
-    o.m     = phi * o.N * u_n;
-    o.dm_dp = phi * dN_dp * u_n;
-    o.dm_dz = phi * (dN_dz * u_n + o.N);                        // d(phi*N*z)/dz
-    // wetting effective saturation from S_a; clipped derivatives.
-    const double Se_raw = (Sa - S_wr) / one_m_Sr;
+        ::m_comp_co2::flash::flashPZ(fmax(p, 1.0e2), z, T_C_member, m_NaCl_member, ::m_comp_co2::flash::EPS_Z, immiscible_member);
+    c.S_g     = rock_S ? S_r     : f.S_g;
+    c.dS_g_dp = rock_S ? dS_r_dp : f.dS_g_dp;
+    c.dS_g_dz = rock_S ? dS_r_dz : f.dS_g_dz;
+    const double Se_raw = (1.0 - c.S_g - S_wr) / one_m_Sr;
     double Se, dSe_dp, dSe_dz;
     if (Se_raw <= 0.0)      { Se = 0.0; dSe_dp = 0.0; dSe_dz = 0.0; }
     else if (Se_raw >= 1.0) { Se = 1.0; dSe_dp = 0.0; dSe_dz = 0.0; }
-    else { Se = Se_raw; dSe_dp = -f.dS_g_dp/one_m_Sr; dSe_dz = -f.dS_g_dz/one_m_Sr; }
+    else { Se = Se_raw; dSe_dp = -c.dS_g_dp/one_m_Sr; dSe_dz = -c.dS_g_dz/one_m_Sr; }
     double krn=0,dkrn=0,krw=0,dkrw=0,thW=0,DthW=0,pc=0,dpc_dSe=0,d2pc=0;
     if (PSK_TYPE_member == 1) {
-      proteus::m_comp_co2::psk::bc_kr_nonwetting_from_Se(Se, alpha, n_vg, krn, dkrn);
+      proteus::m_comp_co2::psk::bc_kr_nonwetting_from_Se(Se, alpha, n_vg, krn, dkrn, Se_trap);
       proteus::m_comp_co2::psk::bc_wetting_from_Se(Se, alpha, n_vg, thetaR, thetaSR, thW, DthW, krw, dkrw);
       proteus::m_comp_co2::psk::bc_pc_from_Se(Se, alpha, n_vg, bc_Se_min, pc, dpc_dSe, d2pc);
     } else {
-      proteus::m_comp_co2::psk::vgm_kr_nonwetting_from_Se(Se, alpha, n_vg, krn, dkrn);
+      proteus::m_comp_co2::psk::vgm_kr_nonwetting_from_Se(Se, alpha, n_vg, krn, dkrn, Se_trap);
       proteus::m_comp_co2::psk::vgm_wetting_from_Se(Se, alpha, n_vg, thetaR, thetaSR, thW, DthW, krw, dkrw);
       proteus::m_comp_co2::psk::vgm_pc_from_Se(Se, alpha, n_vg, pc, dpc_dSe, d2pc);
     }
-    krn  *= krn_end;                                             // fold krn_end into the relperm
-    dkrn *= krn_end;
-    o.krw = krw;  o.dkrw_dp = dkrw*dSe_dp;  o.dkrw_dz = dkrw*dSe_dz;
-    o.krn = krn;  o.dkrn_dp = dkrn*dSe_dp;  o.dkrn_dz = dkrn*dSe_dz;
-    o.pc  = pc;   o.dpc_dp  = dpc_dSe*dSe_dp; o.dpc_dz = dpc_dSe*dSe_dz;
-    o.pcp = dpc_dSe / one_m_Sr;                                  // dp_c/dS_a (QP capillary cross term)
-    const double Mbar_g = f.Y*::m_comp_co2::eos::M_CO2_KG + (1.0-f.Y)*::m_comp_co2::eos::M_H2O_KG;
-    const double Mbar_a = f.X*::m_comp_co2::eos::M_CO2_KG + (1.0-f.X)*::m_comp_co2::eos::M_H2O_KG;
-    o.rgm = f.rho_g*Mbar_g;  o.ram = f.rho_a*Mbar_a;
-    o.drgm_dp = f.drho_g_dp*Mbar_g + f.rho_g*f.dY_dp*dMm;
-    o.drgm_dz = f.drho_g_dz*Mbar_g + f.rho_g*f.dY_dz*dMm;        // drho_g/dz ~ 0
-    o.dram_dp = f.drho_a_dp*Mbar_a + f.rho_a*f.dX_dp*dMm;
-    o.dram_dz = f.drho_a_dz*Mbar_a + f.rho_a*f.dX_dz*dMm;
-    // gas molar mobility lam_g = cg*rho_g*Y*krn (krn already carries krn_end).
-    o.lam_g     = cg*f.rho_g*f.Y*o.krn;
-    o.dlam_g_dp = cg*(f.drho_g_dp*f.Y*o.krn + f.rho_g*f.dY_dp*o.krn + f.rho_g*f.Y*o.dkrn_dp);
-    o.dlam_g_dz = cg*(f.drho_g_dz*f.Y*o.krn + f.rho_g*f.dY_dz*o.krn + f.rho_g*f.Y*o.dkrn_dz);
-    // aqueous molar mobility lam_a = rho_a*X*krw.
-    o.lam_a     = f.rho_a*f.X*o.krw;
-    o.dlam_a_dp = f.drho_a_dp*f.X*o.krw + f.rho_a*f.dX_dp*o.krw + f.rho_a*f.X*o.dkrw_dp;
-    o.dlam_a_dz = f.drho_a_dz*f.X*o.krw + f.rho_a*f.dX_dz*o.krw + f.rho_a*f.X*o.dkrw_dz;
-    return o;
+    double kn = krn, kn_p = dkrn*dSe_dp, kn_z = dkrn*dSe_dz;
+    double kw = krw, kw_p = dkrw*dSe_dp, kw_z = dkrw*dSe_dz;
+    c.pc = pc;  c.dpc_dp = dpc_dSe*dSe_dp;  c.dpc_dz = dpc_dSe*dSe_dz;
+    if (ve) {
+      kn = kn_ve;  kn_p = kn_ve_dp;  kn_z = kn_ve_dz;
+      kw = kw_ve;  kw_p = kw_ve_dp;  kw_z = kw_ve_dz;
+      c.pc = pc_ve;  c.dpc_dp = pc_ve_dp;  c.dpc_dz = pc_ve_dz;
+    }
+    const double Mg = f.Y*::m_comp_co2::eos::M_CO2_KG + (1.0-f.Y)*::m_comp_co2::eos::M_H2O_KG;
+    const double Ma = f.X*::m_comp_co2::eos::M_CO2_KG + (1.0-f.X)*::m_comp_co2::eos::M_H2O_KG;
+    c.rgm = f.rho_g*Mg;  c.drgm_dp = f.drho_g_dp*Mg + f.rho_g*f.dY_dp*dMm;  c.drgm_dz = f.rho_g*f.dY_dz*dMm;
+    c.ram = f.rho_a*Ma;  c.dram_dp = f.drho_a_dp*Ma + f.rho_a*f.dX_dp*dMm;  c.dram_dz = f.drho_a_dz*Ma + f.rho_a*f.dX_dz*dMm;
+    // CO2 (weights Y, X)
+    c.lam_g     = cg*f.rho_g*f.Y*kn;
+    c.dlam_g_dp = cg*(f.drho_g_dp*f.Y*kn + f.rho_g*f.dY_dp*kn + f.rho_g*f.Y*kn_p);
+    c.dlam_g_dz = cg*(                     f.rho_g*f.dY_dz*kn + f.rho_g*f.Y*kn_z);
+    c.lam_a     = f.rho_a*f.X*kw;
+    c.dlam_a_dp = f.drho_a_dp*f.X*kw + f.rho_a*f.dX_dp*kw + f.rho_a*f.X*kw_p;
+    c.dlam_a_dz = f.drho_a_dz*f.X*kw + f.rho_a*f.dX_dz*kw + f.rho_a*f.X*kw_z;
+    // H2O (weights 1-Y, 1-X)
+    const double yw = 1.0-f.Y, dyw_dp = -f.dY_dp, dyw_dz = -f.dY_dz;
+    const double xw = 1.0-f.X, dxw_dp = -f.dX_dp, dxw_dz = -f.dX_dz;
+    c.lwg     = cg*f.rho_g*yw*kn;
+    c.dlwg_dp = cg*(f.drho_g_dp*yw*kn + f.rho_g*dyw_dp*kn + f.rho_g*yw*kn_p);
+    c.dlwg_dz = cg*(                    f.rho_g*dyw_dz*kn + f.rho_g*yw*kn_z);
+    c.lwa     = f.rho_a*xw*kw;
+    c.dlwa_dp = f.drho_a_dp*xw*kw + f.rho_a*dxw_dp*kw + f.rho_a*xw*kw_p;
+    c.dlwa_dz = f.drho_a_dz*xw*kw + f.rho_a*dxw_dz*kw + f.rho_a*xw*kw_z;
+    // Positivity as z -> 0 (CO2 only).
+    const double Z_POS = 1.0e-6;
+    if (f.X <= 0.0) { c.lam_a = 0.0; c.dlam_a_dp = 0.0; c.dlam_a_dz = 0.0; }
+    if (z < Z_POS) {
+      const double s = fmax(z, 0.0) / Z_POS, ds_dz = (z > 0.0) ? 1.0 / Z_POS : 0.0;
+      c.dlam_g_dz = s * c.dlam_g_dz + ds_dz * c.lam_g;
+      c.dlam_g_dp = s * c.dlam_g_dp;
+      c.lam_g     = s * c.lam_g;
+    }
+    return c;
   }
 
   // Inversion routines (vgm_invert_analytic / vgm_invert_newton) are not used by
@@ -2880,6 +2885,12 @@ inline void exteriorNumericalFlux2(const double &bc_flux, proteus_csr_index_t ro
     int                  NNZ_n                      = args.scalar<int>("NNZ_n");
     proteus::pyarray<proteus_csr_index_t>    &csrRowIndeces_n_DofLoops    = args.array<proteus_csr_index_t>("csrRowIndeces_n_DofLoops");
     proteus::pyarray<proteus_csr_index_t>    &csrColumnOffsets_n_DofLoops = args.array<proteus_csr_index_t>("csrColumnOffsets_n_DofLoops");
+    // Full-matrix offsets of the (CO2|H2O row, z|p column) blocks along the comp-1
+    // compact graph (built once in Python), for the DOF-graph flux loop.
+    proteus::pyarray<proteus_csr_index_t>    &csrFull_n_n_DofLoops = args.array<proteus_csr_index_t>("csrFull_n_n_DofLoops");
+    proteus::pyarray<proteus_csr_index_t>    &csrFull_n_w_DofLoops = args.array<proteus_csr_index_t>("csrFull_n_w_DofLoops");
+    proteus::pyarray<proteus_csr_index_t>    &csrFull_w_n_DofLoops = args.array<proteus_csr_index_t>("csrFull_w_n_DofLoops");
+    proteus::pyarray<proteus_csr_index_t>    &csrFull_w_w_DofLoops = args.array<proteus_csr_index_t>("csrFull_w_w_DofLoops");
     proteus::pyarray<double> &dLow_n                    = args.array<double>("dLow_n");
     proteus::pyarray<double> &dEV_n                      = args.array<double>("dEV_n");
     proteus::pyarray<double> &fluxMatrix_n               = args.array<double>("fluxMatrix_n");
@@ -3157,10 +3168,6 @@ inline void exteriorNumericalFlux2(const double &bc_flux, proteus_csr_index_t ro
     }
     // double Rpos[numDOFs], Rneg[numDOFs];
      std::vector<double> Rpos(numDOFs, 0.0), Rneg(numDOFs, 0.0);
-     std::vector<double> TransportMatrix(NNZ, 0.0),
-                        TransportMatrixConsistent(NNZ, 0.0),
-                        TransportMatrixn(NNZ, 0.0),
-                        TransportMatrixConsistentn(NNZ, 0.0);
     //double FluxCorrectionMatrix[NNZ];
     // NOTE: This function follows a different (but equivalent) implementation of the smoothness based indicator than NCLS.h
     // Allocate space for the transport matrices
@@ -3169,7 +3176,6 @@ inline void exteriorNumericalFlux2(const double &bc_flux, proteus_csr_index_t ro
     // double                TransportMatrixn[NNZ], TransportMatrixConsistentn[NNZ];
     std::valarray<double> u_free_dof(numDOFs);
     std::valarray<double> u_free_dof_old(numDOFs);
-    std::valarray<double> ML2(numDOFs);
     // Lumped L2 projection buffers for density
     std::vector<double> rho_dof(numDOFs, 0.0);
     std::vector<double> ML_rho(numDOFs, 0.0);
@@ -3190,12 +3196,6 @@ inline void exteriorNumericalFlux2(const double &bc_flux, proteus_csr_index_t ro
         u_free_dof[r_l2g.data()[eN_nDOF_trial_element + j]]     = u_dof.data()[u_l2g.data()[eN_nDOF_trial_element + j]];
         u_free_dof_old[r_l2g.data()[eN_nDOF_trial_element + j]] = u_dof_old.data()[u_l2g.data()[eN_nDOF_trial_element + j]];
       }
-    for (int i = 0; i < NNZ; i++) {
-      TransportMatrix[i]            = 0.;
-      TransportMatrixConsistent[i]  = 0.;
-      TransportMatrixn[i]           = 0.;
-      TransportMatrixConsistentn[i] = 0.;
-    }
 
     // Project quadrature density to nodal DOFs before constructing nodal
     // stabilization potentials so Phi uses a true nodal density field.
@@ -3226,8 +3226,8 @@ inline void exteriorNumericalFlux2(const double &bc_flux, proteus_csr_index_t ro
     rho_dof_member = rho_dof;
 
     // -------- Comp-1: lumped L2 projections for the upwind potential flux --------
-    // rho_n_phi_dof, rho_w_dof: as before -- invert(COMPONENT=1) and R_diss.
-    // pc_dof, dpc_dof, krn_dof, dkrn_dof, rho_n_dof: nodal closure values
+    // ML_n (lumped volume) and PV_n (pore volume) per node; phi*N and its
+    // derivatives come from one flash per node after the element loop.
     
     std::vector<double> rho_n_phi_dof(numDOFs_n, 0.0);
     // Old-time phi*N for the accumulation old mass m_c_old = (phi*N_old)*z_old.
@@ -3236,161 +3236,63 @@ inline void exteriorNumericalFlux2(const double &bc_flux, proteus_csr_index_t ro
     // Jacobian needs dm_c/dz = phi*(dN/dz*z + N) and dm_c/dp = phi*dN/dp*z.
     std::vector<double> dphiN_dz_dof(numDOFs_n, 0.0);
     std::vector<double> dphiN_dp_dof(numDOFs_n, 0.0);
-    std::vector<double> rho_w_dof(numDOFs_n, 0.0);
-    std::vector<double> rho_n_dof(numDOFs_n, 0.0);
-    std::vector<double> pc_dof(numDOFs_n, 0.0);
-    std::vector<double> dpc_dof(numDOFs_n, 0.0);
-    std::vector<double> krn_dof(numDOFs_n, 0.0);
-    std::vector<double> dkrn_dof(numDOFs_n, 0.0);
-    std::vector<double> rho_n_dof_old(numDOFs_n, 0.0);
-    std::vector<double> pc_dof_old(numDOFs_n, 0.0);
-    std::vector<double> krn_dof_old(numDOFs_n, 0.0);
-    // Uncapped Brooks-Corey p_c (+ dp_c/dS_n and old-time sibling), used ONLY on
-    // material-interface edges for entry-pressure capillary breakthrough. 
-    std::vector<double> pc_uncap_dof(numDOFs_n, 0.0);
-    std::vector<double> dpc_uncap_dof(numDOFs_n, 0.0);
-    std::vector<double> pc_uncap_dof_old(numDOFs_n, 0.0);
     std::vector<double> ML_n(numDOFs_n, 0.0);
+    // Nodal pore volume PV_i = sum_e phi_e int_e N_i dV (exact for P1 with any
+    // element quadrature).  The CO2 storage phi*N is evaluated NODALLY below,
+    // (phi*N)_i = PV_i/ML_i * N(p_i, z_i), like the H2O storage, so the two
+    // components stay consistent whatever quadrature the deck uses.
+    std::vector<double> PV_n(numDOFs_n, 0.0);
+    // Nodal total molar density N = rho_g*S_g + rho_a*(1-S_g) and its (p, z)
+    // derivatives, current and t^n: the storage of BOTH components,
+    //   m_w = (PV_i/ML_i) N_i (1-z_i),   m_c = (PV_i/ML_i) N_i z_i.
+    std::vector<double> N_dof(numDOFs_n, 0.0), dN_dp_dof(numDOFs_n, 0.0),
+                        dN_dz_dof(numDOFs_n, 0.0), N_old_dof(numDOFs_n, 0.0);
     for (proteus_index_t eN = 0; eN < nElements_global; eN++) {
       const int    mat_eN_proj = elementMaterialTypes.data()[eN];
       const double phi_eN      = thetaR.data()[mat_eN_proj] + thetaSR.data()[mat_eN_proj];
-      const double alpha_eN_p  = alpha.data()[mat_eN_proj];
-      const double n_vg_eN_p   = n.data()[mat_eN_proj];
-      const double krn_end_p   = krn_end.data()[mat_eN_proj];
-      const double S_wr_p      = thetaR.data()[mat_eN_proj] / phi_eN;
-      const double one_m_Sr_p  = 1.0 - S_wr_p;
-      const double Se_trap_L3043 = 1.0 - S_gr.data()[mat_eN_proj] / one_m_Sr_p;  // gas-only residual trapping
-      const proteus_index_t eN_nDOF_trial_element = eN * nDOF_trial_element;
       for (int k = 0; k < nQuadraturePoints_element; k++) {
         double jac[nSpace * nSpace], jacDet, jacInv[nSpace * nSpace], x_p, y_p, z_p;
         ck.calculateMapping_element(eN, k, mesh_dof.data(), mesh_l2g.data(),
                                     mesh_trial_ref.data(), mesh_grad_trial_ref.data(),
                                     jac, jacDet, jacInv, x_p, y_p, z_p);
         const double dV = std::fabs(jacDet) * dV_ref.data()[k];
-        // Current iterate values at QP.
-        double u_w_p = 0.0, u_n_p = 0.0;
-        ck.valFromDOF(u_dof.data(),
-                      &u_l2g.data()[eN_nDOF_trial_element],
-                      &u_trial_ref.data()[k * nDOF_trial_element], u_w_p);
-        ck.valFromDOF(u_dof_n.data(),
-                      &u_l2g_n.data()[eN_nDOF_trial_element],
-                      &u_trial_ref.data()[k * nDOF_trial_element], u_n_p);
-        // Closure at current iterate -- Se, p_c, dp_c/dS_n, k_rn, dk_rn/dS_n.
-        const double Se_p_raw = (1.0 - u_n_p - S_wr_p) / one_m_Sr_p;
-        double Se_p, dSe_du_n_p;
-        if (Se_p_raw <= 0.0)      { Se_p = 0.0; dSe_du_n_p = 0.0; }
-        else if (Se_p_raw >= 1.0) { Se_p = 1.0; dSe_du_n_p = 0.0; }
-        else                      { Se_p = Se_p_raw; dSe_du_n_p = -1.0 / one_m_Sr_p; }
-        double pc_p = 0.0, dpc_dSe_p = 0.0, d2pc_p_unused = 0.0;
-        if (PSK_TYPE_member == 1)
-          proteus::m_comp_co2::psk::bc_pc_from_Se(Se_p, alpha_eN_p, n_vg_eN_p, bc_Se_min.data()[mat_eN_proj], pc_p, dpc_dSe_p, d2pc_p_unused);
-        else
-          proteus::m_comp_co2::psk::vgm_pc_from_Se(Se_p, alpha_eN_p, n_vg_eN_p, pc_p, dpc_dSe_p, d2pc_p_unused);
-        const double dpc_dSn_p = dpc_dSe_p * dSe_du_n_p;
-        double krn_p = 0.0, dkrn_dSe_p = 0.0;
-        if (PSK_TYPE_member == 1)
-          proteus::m_comp_co2::psk::bc_kr_nonwetting_from_Se(Se_p, alpha_eN_p, n_vg_eN_p, krn_p, dkrn_dSe_p, Se_trap_L3043);
-        else
-          proteus::m_comp_co2::psk::vgm_kr_nonwetting_from_Se(Se_p, alpha_eN_p, n_vg_eN_p, krn_p, dkrn_dSe_p, Se_trap_L3043);
-        krn_p             = krn_p * krn_end_p / mu_n;
-        const double dkrn_dSn_p = dkrn_dSe_p * krn_end_p * dSe_du_n_p / mu_n;
-        const double rho_n_p     = rho_n_compressible ? (rho_n * exp(fmin((u_w_p + pc_p) * inv_p_ref_n, 50.0))) : rho_n;
-        const double phi_rho_n_qp = phi_eN * rho_n_p;
-        // Old-time-level values for the (1-Theta) part of the edge flux.
-        double u_w_p_old = 0.0, u_n_p_old = 0.0;
-        ck.valFromDOF(u_dof_old.data(),
-                      &u_l2g.data()[eN_nDOF_trial_element],
-                      &u_trial_ref.data()[k * nDOF_trial_element], u_w_p_old);
-        ck.valFromDOF(u_dof_n_old.data(),
-                      &u_l2g_n.data()[eN_nDOF_trial_element],
-                      &u_trial_ref.data()[k * nDOF_trial_element], u_n_p_old);
-        const double Se_p_old_raw = (1.0 - u_n_p_old - S_wr_p) / one_m_Sr_p;
-        double Se_p_old;
-        if (Se_p_old_raw <= 0.0)      Se_p_old = 0.0;
-        else if (Se_p_old_raw >= 1.0) Se_p_old = 1.0;
-        else                          Se_p_old = Se_p_old_raw;
-        double pc_p_old = 0.0, dpc_p_old_unused = 0.0, d2pc_p_old_unused = 0.0;
-        if (PSK_TYPE_member == 1)
-          proteus::m_comp_co2::psk::bc_pc_from_Se(Se_p_old, alpha_eN_p, n_vg_eN_p, bc_Se_min.data()[mat_eN_proj], pc_p_old, dpc_p_old_unused, d2pc_p_old_unused);
-        else
-          proteus::m_comp_co2::psk::vgm_pc_from_Se(Se_p_old, alpha_eN_p, n_vg_eN_p, pc_p_old, dpc_p_old_unused, d2pc_p_old_unused);
-        double krn_p_old = 0.0, dkrn_p_old_unused = 0.0;
-        if (PSK_TYPE_member == 1)
-          proteus::m_comp_co2::psk::bc_kr_nonwetting_from_Se(Se_p_old, alpha_eN_p, n_vg_eN_p, krn_p_old, dkrn_p_old_unused, Se_trap_L3043);
-        else
-          proteus::m_comp_co2::psk::vgm_kr_nonwetting_from_Se(Se_p_old, alpha_eN_p, n_vg_eN_p, krn_p_old, dkrn_p_old_unused, Se_trap_L3043);
-        krn_p_old = krn_p_old * krn_end_p / mu_n;
-        const double rho_n_p_old = rho_n_compressible ? (rho_n * exp(fmin((u_w_p_old + pc_p_old) * inv_p_ref_n, 50.0))) : rho_n;
-        // TADR brine density at this QP.
-        const proteus_index_t eN_k_proj    = eN * nQuadraturePoints_element + k;
-        const double rho_w_qp_proj = q_rho.data()[eN_k_proj];
-        const double p_cl_pr     = fmax(u_w_p, 1.0e2);
-        const double p_cl_pr_old = fmax(u_w_p_old, 1.0e2);
-        ::m_comp_co2::flash::FlashState fs_pr =
-            ::m_comp_co2::flash::flashPZ(p_cl_pr, u_n_p, T_C_member, m_NaCl_member, ::m_comp_co2::flash::EPS_Z, immiscible_member);
-        ::m_comp_co2::flash::FlashState fs_pr_old =
-            ::m_comp_co2::flash::flashPZ(p_cl_pr_old, u_n_p_old, T_C_member, m_NaCl_member, ::m_comp_co2::flash::EPS_Z, immiscible_member);
-        const double Sa_pr    = 1.0 - fs_pr.S_g;
-        const double N_pr     = fs_pr.rho_g*fs_pr.S_g + fs_pr.rho_a*Sa_pr;
-        const double dN_dp_pr = fs_pr.drho_g_dp*fs_pr.S_g + fs_pr.rho_g*fs_pr.dS_g_dp
-                              + fs_pr.drho_a_dp*Sa_pr     - fs_pr.rho_a*fs_pr.dS_g_dp;
-        const double dN_dz_pr = fs_pr.drho_g_dz*fs_pr.S_g + fs_pr.rho_g*fs_pr.dS_g_dz
-                              + fs_pr.drho_a_dz*Sa_pr     - fs_pr.rho_a*fs_pr.dS_g_dz;
-        const double N_pr_old = fs_pr_old.rho_g*fs_pr_old.S_g
-                              + fs_pr_old.rho_a*(1.0 - fs_pr_old.S_g);
-        const double phiN_qp     = phi_eN * N_pr;
-        const double phiN_old_qp = phi_eN * N_pr_old;
-        const double dphiN_dz_qp = phi_eN * dN_dz_pr;
-        const double dphiN_dp_qp = phi_eN * dN_dp_pr;
         for (int i = 0; i < nDOF_test_element; i++) {
           const proteus_index_t eN_i = eN * nDOF_test_element + i;
-          const proteus_index_t gi   = u_l2g_n.data()[eN_i];   // comp-1 DOF (lumped phi*N projection)
+          const proteus_index_t gi   = u_l2g_n.data()[eN_i];   // comp-1 DOF
           const double u_test_dV = u_test_ref.data()[k * nDOF_trial_element + i] * dV;
-          // P1: phi*N (and derivatives) for the compositional CO2 accumulation.
-          rho_n_phi_dof[gi]     += phiN_qp * u_test_dV;
-          rho_n_phi_dof_old[gi] += phiN_old_qp * u_test_dV;
-          dphiN_dz_dof[gi]      += dphiN_dz_qp * u_test_dV;
-          dphiN_dp_dof[gi]      += dphiN_dp_qp * u_test_dV;
-          // Phase-based closures below still feed the (P2) upwind flux pass.
-          rho_w_dof[gi]     += rho_w_qp_proj * u_test_dV;
-          rho_n_dof[gi]     += rho_n_p * u_test_dV;
-          pc_dof[gi]        += pc_p * u_test_dV;
-          dpc_dof[gi]       += dpc_dSn_p * u_test_dV;
-          krn_dof[gi]       += krn_p * u_test_dV;
-          dkrn_dof[gi]      += dkrn_dSn_p * u_test_dV;
-          rho_n_dof_old[gi] += rho_n_p_old * u_test_dV;
-          pc_dof_old[gi]    += pc_p_old * u_test_dV;
-          krn_dof_old[gi]   += krn_p_old * u_test_dV;
+          // Pore volume for the nodal CO2 storage (flash at the node, below).
+          PV_n[gi] += phi_eN * u_test_dV;
           ML_n[gi]          += u_test_dV;
         }
       }
     }
-    // Normalize over ALL comp-1 nodes (numDOFs_n), not numDOFs_u -- the arrays
-    // and the projection above span every mesh node, including the top-boundary
-    // p_w-Dirichlet nodes that are absent from the comp-0 free-DOF count.
+    // Nodal state of both components, over every node (numDOFs_n = numDOFs_u:
+    // the Dirichlet p DOFs stay free, weak-Dirichlet DOF sets).
     for (int i = 0; i < numDOFs_n; ++i) {
       if (ML_n[i] > 0.0) {
-        rho_n_phi_dof[i] /= ML_n[i];
-        rho_n_phi_dof_old[i] /= ML_n[i];
-        dphiN_dz_dof[i]  /= ML_n[i];
-        dphiN_dp_dof[i]  /= ML_n[i];
-        rho_w_dof[i]     /= ML_n[i];
-        rho_n_dof[i]     /= ML_n[i];
-        pc_dof[i]        /= ML_n[i];
-        dpc_dof[i]       /= ML_n[i];
-        krn_dof[i]       /= ML_n[i];
-        dkrn_dof[i]      /= ML_n[i];
-        rho_n_dof_old[i] /= ML_n[i];
-        pc_dof_old[i]    /= ML_n[i];
-        krn_dof_old[i]   /= ML_n[i];
+        // Nodal CO2 storage: phi*N at the node's own (p, z), current and t^n.
+        // p is mesh-node indexed (u_dof) and z comp-1 indexed; equal for P1.
+        const double phi_i = PV_n[i] / ML_n[i];
+        ::m_comp_co2::flash::FlashState fs_i =
+            ::m_comp_co2::flash::flashPZ(fmax(u_dof.data()[i], 1.0e2), u_dof_n.data()[i],
+                                         T_C_member, m_NaCl_member, ::m_comp_co2::flash::EPS_Z, immiscible_member);
+        ::m_comp_co2::flash::FlashState fs_i_old =
+            ::m_comp_co2::flash::flashPZ(fmax(u_dof_old.data()[i], 1.0e2), u_dof_n_old.data()[i],
+                                         T_C_member, m_NaCl_member, ::m_comp_co2::flash::EPS_Z, immiscible_member);
+        const double Sa_i  = 1.0 - fs_i.S_g;
+        N_dof[i]     = fs_i.rho_g*fs_i.S_g + fs_i.rho_a*Sa_i;
+        N_old_dof[i] = fs_i_old.rho_g*fs_i_old.S_g + fs_i_old.rho_a*(1.0 - fs_i_old.S_g);
+        dN_dz_dof[i] = fs_i.drho_g_dz*fs_i.S_g + fs_i.rho_g*fs_i.dS_g_dz
+                     + fs_i.drho_a_dz*Sa_i     - fs_i.rho_a*fs_i.dS_g_dz;
+        dN_dp_dof[i] = fs_i.drho_g_dp*fs_i.S_g + fs_i.rho_g*fs_i.dS_g_dp
+                     + fs_i.drho_a_dp*Sa_i     - fs_i.rho_a*fs_i.dS_g_dp;
+        rho_n_phi_dof[i]     = phi_i * N_dof[i];
+        rho_n_phi_dof_old[i] = phi_i * N_old_dof[i];
+        dphiN_dz_dof[i]      = phi_i * dN_dz_dof[i];
+        dphiN_dp_dof[i]      = phi_i * dN_dp_dof[i];
       } else {
         rho_n_phi_dof[i] = thetaR.data()[0] + thetaSR.data()[0]; // fallback
         rho_n_phi_dof_old[i] = thetaR.data()[0] + thetaSR.data()[0]; // fallback
-        rho_w_dof[i]     = rho;                                  // fallback
-        rho_n_dof[i]     = rho_n;                                // fallback
-        rho_n_dof_old[i] = rho_n;
-        // pc, dpc, krn, dkrn default to 0 -- only nodes with no element
-        // contributions ever hit this branch.
       }
       rho_n_phi_dof[i] = std::max(rho_n_phi_dof[i], 1.0e-16);
     }
@@ -3407,7 +3309,6 @@ inline void exteriorNumericalFlux2(const double &bc_flux, proteus_csr_index_t ro
         global_entropy_residual[i]  = 0.;
       }
       boundary_integral[i] = 0.;
-      ML2[i]               = 0.0;
     }
 
     //////////////////////////////////////////////
@@ -3424,8 +3325,6 @@ inline void exteriorNumericalFlux2(const double &bc_flux, proteus_csr_index_t ro
       const proteus_index_t eN_nDOF_mesh_trial_element = eN * nDOF_mesh_trial_element;
       //declare local storage for local contributions and initialize
       double elementResidual_u[nDOF_test_element], element_entropy_residual[nDOF_test_element], Phi[nDOF_trial_element], Phi_n[nDOF_trial_element];
-      double elementTransport[nDOF_test_element][nDOF_trial_element], elementTransportConsistent[nDOF_test_element][nDOF_trial_element];
-      double elementTransportn[nDOF_test_element][nDOF_trial_element], elementTransportConsistentn[nDOF_test_element][nDOF_trial_element];
       for (int j = 0; j < nDOF_trial_element; j++) {
         const proteus_index_t u_gj = u_l2g.data()[eN_nDOF_trial_element + j];
         const proteus_index_t free_gj = r_l2g.data()[eN_nDOF_trial_element + j];
@@ -3442,12 +3341,6 @@ inline void exteriorNumericalFlux2(const double &bc_flux, proteus_csr_index_t ro
       for (int i = 0; i < nDOF_test_element; i++) {
         elementResidual_u[i]        = 0.0;
         element_entropy_residual[i] = 0.0;
-        for (int j = 0; j < nDOF_trial_element; j++) {
-          elementTransport[i][j]            = 0.0;
-          elementTransportConsistent[i][j]  = 0.0;
-          elementTransportn[i][j]           = 0.0;
-          elementTransportConsistentn[i][j] = 0.0;
-        }
       }
       //loop over quadrature points and compute integrands
       for (int k = 0; k < nQuadraturePoints_element; k++) {
@@ -3612,7 +3505,6 @@ inline void exteriorNumericalFlux2(const double &bc_flux, proteus_csr_index_t ro
         for (int i = 0; i < nDOF_test_element; i++) {
           // VECTOR OF ENTROPY RESIDUAL //
           proteus_index_t eN_i = eN * nDOF_test_element + i;
-          ML2[r_l2g.data()[eN_i]] += u_test_dV[i];
           if (STABILIZATION_TYPE == STABILIZATION::EV_Stab) // EV stab
           {
             double uni = u_dof_old.data()[u_l2g.data()[eN_i]];
@@ -3621,18 +3513,6 @@ inline void exteriorNumericalFlux2(const double &bc_flux, proteus_csr_index_t ro
           }
 
           elementResidual_u[i] += m * u_test_dV[i];
-          ///////////////
-          // j-th LOOP // To construct transport matrices
-          ///////////////
-          
-          for (int j = 0; j < nDOF_trial_element; j++) {
-            int j_nSpace = j * nSpace;
-            int i_nSpace = i * nSpace;
-            elementTransport[i][j] += ck.SimpleDiffusionJacobian_weak(a_rowptr.data(), a_colind.data(), as, &u_grad_trial[j_nSpace], &u_grad_test_dV[i_nSpace]);
-            elementTransportConsistent[i][j] += ck.SimpleDiffusionJacobian_weak(a_rowptr.data(), a_colind.data(), a, &u_grad_trial[j_nSpace], &u_grad_test_dV[i_nSpace]);
-            elementTransportn[i][j] += ck.SimpleDiffusionJacobian_weak(a_rowptr.data(), a_colind.data(), asn, &u_grad_trial[j_nSpace], &u_grad_test_dV[i_nSpace]);
-            elementTransportConsistentn[i][j] += ck.SimpleDiffusionJacobian_weak(a_rowptr.data(), a_colind.data(), an, &u_grad_trial[j_nSpace], &u_grad_test_dV[i_nSpace]);
-          }
         } //i 
         //save solution for other models
         q_u.data()[eN_k] = u;
@@ -3647,14 +3527,6 @@ inline void exteriorNumericalFlux2(const double &bc_flux, proteus_csr_index_t ro
         // distribute entropy_residual
         if (STABILIZATION_TYPE == STABILIZATION::EV_Stab) // EV Stab
           global_entropy_residual[gi] += element_entropy_residual[i];
-        // distribute transport matrices
-        for (int j = 0; j < nDOF_trial_element; j++) {
-          proteus_index_t eN_i_j = eN_i * nDOF_trial_element + j;
-          TransportMatrix[csrRowIndeces_CellLoops.data()[eN_i] + csrColumnOffsets_CellLoops.data()[eN_i_j]] += elementTransport[i][j];
-          TransportMatrixConsistent[csrRowIndeces_CellLoops.data()[eN_i] + csrColumnOffsets_CellLoops.data()[eN_i_j]] += elementTransportConsistent[i][j];
-          TransportMatrixn[csrRowIndeces_CellLoops.data()[eN_i] + csrColumnOffsets_CellLoops.data()[eN_i_j]] += elementTransportn[i][j];
-          TransportMatrixConsistentn[csrRowIndeces_CellLoops.data()[eN_i] + csrColumnOffsets_CellLoops.data()[eN_i_j]] += elementTransportConsistentn[i][j];
-        } //j
       } //i
       
     } //elementsxw
@@ -3974,24 +3846,22 @@ inline void exteriorNumericalFlux2(const double &bc_flux, proteus_csr_index_t ro
               globalJacobian.data()[csrRowIndeces_u_u[eN_i] + csrColumnOffsets_eb_u_u[ebN_i_j]] += fluxJacobian_u_u[j] * u_test_dS[i];
             } else {
               globalJacobian.data()[csrRowIndeces_u_u[eN_i] + csrColumnOffsets_eb_u_u[ebN_i_j]] += bfluxJacobian_u_u[j] * u_test_dS[i];
-              TransportMatrix[csrRowIndeces_u_u[eN_i] + csrColumnOffsets_eb_u_u[ebN_i_j]] += fluxJacobian_u_u[j] * u_test_dS[i];
-              TransportMatrixConsistent[csrRowIndeces_u_u[eN_i] + csrColumnOffsets_eb_u_u[ebN_i_j]] += fluxJacobian_u_u[j] * u_test_dS[i];
-              TransportMatrixn[csrRowIndeces_u_u[eN_i] + csrColumnOffsets_eb_u_u[ebN_i_j]] += fluxJacobian_un_un[j] * u_test_dS[i];
-              TransportMatrixConsistentn[csrRowIndeces_u_u[eN_i] + csrColumnOffsets_eb_u_u[ebN_i_j]] += fluxJacobian_un_un[j] * u_test_dS[i];
             }
           } //j
         } //i
       } //kb
+      // comp-0 rows are indexed by FREE DOF (r_l2g) and Dirichlet-masked, as in
+      // the element loop's H2O scatter.  u_l2g (mesh node) is only equal to
+      // r_l2g because the decks keep Dirichlet DOFs free (weak-Dirichlet DOF sets).
       for (int i = 0; i < nDOF_test_element; i++) {
-          proteus_index_t eN_i = eN * nDOF_test_element + i;
-          globalResidual.data()[offset_u + stride_u * u_l2g.data()[eN_i]] += elementResidual_u[i];
+          const proteus_index_t fi = r_l2g.data()[eN * nDOF_test_element + i];
+          globalResidual.data()[offset_u + stride_u * fi] += bc_mask.data()[fi] * elementResidual_u[i];
       }//i
     } //ebNE
     /////////////////////////////////////////////////////////////////
     // COMPUTE SMOOTHNESS INDICATOR and NORMALIZE ENTROPY RESIDUAL //
     /////////////////////////////////////////////////////////////////
     // NOTE: see NCLS.h for a different but equivalent implementation of this.
-    std::vector<double> cflux(numDOFs, 0.0);
     for (int i = 0; i < numDOFs_u; i++) {
       double gi[nSpace], Cij[nSpace], xi[nSpace], etaMaxi, etaMini;
       const int node_i = freeDOFToNode_u.data()[i];
@@ -4087,258 +3957,6 @@ inline void exteriorNumericalFlux2(const double &bc_flux, proteus_csr_index_t ro
 
       if (POWER_SMOOTHNESS_INDICATOR == 0) psi[i] = 1.0;
       else psi[i] = std::pow(alphai, POWER_SMOOTHNESS_INDICATOR); //NOTE: they use alpha^2 in the paper
-    }
-    std::vector<double> w_lam_g(numDOFs_u, 0.0),  w_lam_a(numDOFs_u, 0.0);
-    std::vector<double> w_dlam_g_dp(numDOFs_u, 0.0), w_dlam_g_dz(numDOFs_u, 0.0);
-    std::vector<double> w_dlam_a_dp(numDOFs_u, 0.0), w_dlam_a_dz(numDOFs_u, 0.0);
-    std::vector<double> w_pc(numDOFs_u, 0.0), w_dpc_dp(numDOFs_u, 0.0), w_dpc_dz(numDOFs_u, 0.0);
-    std::vector<double> w_rgm(numDOFs_u, 0.0), w_ram(numDOFs_u, 0.0);
-    std::vector<double> w_drgm_dp(numDOFs_u, 0.0), w_drgm_dz(numDOFs_u, 0.0);
-    std::vector<double> w_dram_dp(numDOFs_u, 0.0), w_dram_dz(numDOFs_u, 0.0);
-    std::vector<double> w_lam_g_old(numDOFs_u, 0.0), w_lam_a_old(numDOFs_u, 0.0);
-    std::vector<double> w_pc_old(numDOFs_u, 0.0);
-    std::vector<double> w_rgm_old(numDOFs_u, 0.0), w_ram_old(numDOFs_u, 0.0);
-    {
-      const double dMm_w = ::m_comp_co2::eos::M_CO2_KG - ::m_comp_co2::eos::M_H2O_KG;
-      for (int i = 0; i < numDOFs_u; i++) {
-        const int    node_i   = freeDOFToNode_u.data()[i];
-        const int    mat_i   = freeDOFMaterialTypes.data()[i];
-        const double alpha_i  = alpha.data()[mat_i];
-        const double n_vg_i   = n.data()[mat_i];
-        const double krn_end_i= krn_end.data()[mat_i];
-        const double phi_i    = thetaR.data()[mat_i] + thetaSR.data()[mat_i];
-        const double S_wr_i   = thetaR.data()[mat_i] / phi_i;
-        const double one_m_Sr_i = 1.0 - S_wr_i;
-        const double Se_trap_L3923 = 1.0 - S_gr.data()[mat_i] / one_m_Sr_i;  // gas-only residual trapping
-        const double cg_i     = krn_end_i / mu_n;
-        // --- current iterate ---
-        const double p_cl = fmax(u_free_dof[i], 1.0e2);
-        ::m_comp_co2::flash::FlashState f =
-            ::m_comp_co2::flash::flashPZ(p_cl, u_dof_n.data()[node_i], T_C_member, m_NaCl_member, ::m_comp_co2::flash::EPS_Z, immiscible_member);
-        const double Sa = 1.0 - f.S_g;
-        const double Se_raw = (Sa - S_wr_i) / one_m_Sr_i;
-        double Se, dSe_dp, dSe_dz;
-        if (Se_raw <= 0.0)      { Se = 0.0; dSe_dp = 0.0; dSe_dz = 0.0; }
-        else if (Se_raw >= 1.0) { Se = 1.0; dSe_dp = 0.0; dSe_dz = 0.0; }
-        else { Se = Se_raw; dSe_dp = -f.dS_g_dp/one_m_Sr_i; dSe_dz = -f.dS_g_dz/one_m_Sr_i; }
-        double krn=0,dkrn=0,krw=0,dkrw=0,thW=0,DthW=0,pc=0,dpc_dSe=0,d2pc=0;
-        if (PSK_TYPE_member == 1) {
-          proteus::m_comp_co2::psk::bc_kr_nonwetting_from_Se(Se, alpha_i, n_vg_i, krn, dkrn, Se_trap_L3923);
-          proteus::m_comp_co2::psk::bc_wetting_from_Se(Se, alpha_i, n_vg_i, thetaR.data()[mat_i], thetaSR.data()[mat_i], thW, DthW, krw, dkrw);
-          proteus::m_comp_co2::psk::bc_pc_from_Se(Se, alpha_i, n_vg_i, bc_Se_min.data()[mat_i], pc, dpc_dSe, d2pc);
-        } else {
-          proteus::m_comp_co2::psk::vgm_kr_nonwetting_from_Se(Se, alpha_i, n_vg_i, krn, dkrn, Se_trap_L3923);
-          proteus::m_comp_co2::psk::vgm_wetting_from_Se(Se, alpha_i, n_vg_i, thetaR.data()[mat_i], thetaSR.data()[mat_i], thW, DthW, krw, dkrw);
-          proteus::m_comp_co2::psk::vgm_pc_from_Se(Se, alpha_i, n_vg_i, pc, dpc_dSe, d2pc);
-        }
-        w_pc[i] = pc;  w_dpc_dp[i] = dpc_dSe*dSe_dp;  w_dpc_dz[i] = dpc_dSe*dSe_dz;
-        const double Mg = f.Y*::m_comp_co2::eos::M_CO2_KG + (1.0-f.Y)*::m_comp_co2::eos::M_H2O_KG;
-        const double Ma = f.X*::m_comp_co2::eos::M_CO2_KG + (1.0-f.X)*::m_comp_co2::eos::M_H2O_KG;
-        w_rgm[i] = f.rho_g*Mg;  w_ram[i] = f.rho_a*Ma;
-        w_drgm_dp[i] = f.drho_g_dp*Mg + f.rho_g*f.dY_dp*dMm_w;  w_drgm_dz[i] = f.rho_g*f.dY_dz*dMm_w;
-        w_dram_dp[i] = f.drho_a_dp*Ma + f.rho_a*f.dX_dp*dMm_w;  w_dram_dz[i] = f.drho_a_dz*Ma + f.rho_a*f.dX_dz*dMm_w;
-        // H2O molar mobilities: gas weight (1-Y), aqueous weight (1-X).
-        const double yw = 1.0 - f.Y, dyw_dp = -f.dY_dp, dyw_dz = -f.dY_dz;
-        const double xw = 1.0 - f.X, dxw_dp = -f.dX_dp, dxw_dz = -f.dX_dz;
-        w_lam_g[i]     = cg_i*f.rho_g*yw*krn;
-        w_dlam_g_dp[i] = cg_i*(f.drho_g_dp*yw*krn + f.rho_g*dyw_dp*krn + f.rho_g*yw*dkrn*dSe_dp);
-        w_dlam_g_dz[i] = cg_i*(                      f.rho_g*dyw_dz*krn + f.rho_g*yw*dkrn*dSe_dz);
-        w_lam_a[i]     = f.rho_a*xw*krw;
-        w_dlam_a_dp[i] = f.drho_a_dp*xw*krw + f.rho_a*dxw_dp*krw + f.rho_a*xw*dkrw*dSe_dp;
-        w_dlam_a_dz[i] = f.drho_a_dz*xw*krw + f.rho_a*dxw_dz*krw + f.rho_a*xw*dkrw*dSe_dz;
-        // --- old time level (frozen; feeds the (1-Theta) part, no derivatives) ---
-        const double p_cl_o = fmax(u_free_dof_old[i], 1.0e2);
-        ::m_comp_co2::flash::FlashState fo =
-            ::m_comp_co2::flash::flashPZ(p_cl_o, u_dof_n_old.data()[node_i], T_C_member, m_NaCl_member, ::m_comp_co2::flash::EPS_Z, immiscible_member);
-        const double Sa_o = 1.0 - fo.S_g;
-        const double Se_o_raw = (Sa_o - S_wr_i) / one_m_Sr_i;
-        const double Se_o = Se_o_raw <= 0.0 ? 0.0 : (Se_o_raw >= 1.0 ? 1.0 : Se_o_raw);
-        double krn_o=0,dkrn_o=0,krw_o=0,dkrw_o=0,thW_o=0,DthW_o=0,pc_o=0,dpc_o=0,d2pc_o=0;
-        if (PSK_TYPE_member == 1) {
-          proteus::m_comp_co2::psk::bc_kr_nonwetting_from_Se(Se_o, alpha_i, n_vg_i, krn_o, dkrn_o, Se_trap_L3923);
-          proteus::m_comp_co2::psk::bc_wetting_from_Se(Se_o, alpha_i, n_vg_i, thetaR.data()[mat_i], thetaSR.data()[mat_i], thW_o, DthW_o, krw_o, dkrw_o);
-          proteus::m_comp_co2::psk::bc_pc_from_Se(Se_o, alpha_i, n_vg_i, bc_Se_min.data()[mat_i], pc_o, dpc_o, d2pc_o);
-        } else {
-          proteus::m_comp_co2::psk::vgm_kr_nonwetting_from_Se(Se_o, alpha_i, n_vg_i, krn_o, dkrn_o, Se_trap_L3923);
-          proteus::m_comp_co2::psk::vgm_wetting_from_Se(Se_o, alpha_i, n_vg_i, thetaR.data()[mat_i], thetaSR.data()[mat_i], thW_o, DthW_o, krw_o, dkrw_o);
-          proteus::m_comp_co2::psk::vgm_pc_from_Se(Se_o, alpha_i, n_vg_i, pc_o, dpc_o, d2pc_o);
-        }
-        w_pc_old[i] = pc_o;
-        const double Mg_o = fo.Y*::m_comp_co2::eos::M_CO2_KG + (1.0-fo.Y)*::m_comp_co2::eos::M_H2O_KG;
-        const double Ma_o = fo.X*::m_comp_co2::eos::M_CO2_KG + (1.0-fo.X)*::m_comp_co2::eos::M_H2O_KG;
-        w_rgm_old[i] = fo.rho_g*Mg_o;  w_ram_old[i] = fo.rho_a*Ma_o;
-        w_lam_g_old[i] = cg_i*fo.rho_g*(1.0-fo.Y)*krn_o;
-        w_lam_a_old[i] = fo.rho_a*(1.0-fo.X)*krw_o;
-      }
-    }
-    /////////////////////////////////////////////
-    // ** LOOP IN DOFs FOR EDGE BASED TERMS ** //
-    /////////////////////////////////////////////
-    // only iterate component-0 DOFs here. Component 1
-    // (trivial gas eq) is assembled by the dedicated element loop appended
-    // at the end of this function.
-    for (int i = 0; i < numDOFs_u; i++) {
-      proteus_csr_index_t ii = -1;
-      double sum_abs_dt_times_fH_minus_fL = 0.0, MLi = ML.data()[i];
-      double Kr, dKr, Krn, dKrn;
-      double J_ii = 0.0;
-      double ith_dissipative_term           = 0;
-      double ith_low_order_dissipative_term = 0;
-      double ith_flux_term                  = 0;
-      double ith_consistent_flux_term       = 0;
-      double dLii                           = 0.;
-      double m, dm, f[nSpace], df[nSpace], a[nnz], da[nnz], as[nnz];
-      double dmn, fn[nSpace], dfn[nSpace], an[nnz], dan[nnz], asn[nnz];
-      // Cross-derivatives used by the (0,1) coupling wired into the low-order
-      // wetting operator below: dm/du_n is added to the lumped-mass coupling
-      // (row_w, col_n_i), and dkr/du_n[upwind] is added to the Kuzmin upwind
-      // term at (row_w, col_n_upwind). The 'n_old' variants describe the
-      // frozen time history -- they don't contribute to the Jacobian.
-      double dm_du_n_fct, dkr_du_n_fct, df_du_n_fct[nSpace], da_du_n_fct[nnz];
-      double dmn_du_n_fct, dkrn_du_n_fct, dfn_du_n_fct[nSpace], dan_du_n_fct[nnz];
-
-      const double rho_i = rho_dof[i];
-      const int node_i = freeDOFToNode_u.data()[i];
-
-      double thetaW_tmp = 0.0;
-      // loop over the sparsity pattern of the i-th DOF
-      for (proteus_csr_index_t offset = csrRowIndeces_DofLoops.data()[i]; offset < csrRowIndeces_DofLoops.data()[i + 1]; offset++) {
-        proteus_csr_index_t j = csrColumnOffsets_DofLoops.data()[offset];
-        const proteus_csr_index_t full_offset = full_offset_from_compact(i, j);
-        assert(full_offset >= 0);
-        if (i == j) ii = full_offset;
-        const double rho_j = rho_dof[j];
-        const int node_j = freeDOFToNode_u.data()[j];
-        const double rho_edge = 0.5 * (rho_i + rho_j);
-        // ===== P3c: compositional H2O edge flux  F_0 = F_g^w + F_a^w =====
-        // Replaces the single-phase Kuzmin wetting flux fL = krw*tau*delta_phi.
-        //   F_g^w = tau * lam_g^w_up * dPhi_g,  lam_g^w = (krn_end/mu_n)*rho_g*(1-Y)*krn
-        //   F_a^w = tau * lam_a^w_up * dPhi_a,  lam_a^w = rho_a*(1-X)*krw
-        //   dPhi_g = d(p+pc) - rho_g_mass_edge*g.dx,  dPhi_a = dp - rho_a_mass_edge*g.dx
-        // The two-phase potentials, mobilities and densities come from the
-        // per-free-DOF flash cache (w_*) built above; node closures use the
-        // single-nodal rock freeDOFMaterialTypes[i] (comp-0 skeleton kept).
-        // BARE transmissibility tau = -TransportMatrix[ij]/rho_edge strips the
-        // rho_w baked into as=rhom*KWs (TransportMatrix = int rhom*KWs gg) so
-        // density/mobility live in lam^w/dPhi (the memory's tau/rho_edge option).
-        // No high-order term, no EV graph dissipation, no capillary entry-pressure
-        // gate (comp-0 gas branch carries only water vapor 1-Y ~ tiny; the DOF-graph
-        // loop has no per-element context for the two-sided barrier).  comp-0 FCT
-        // is a pass-through: dt_times_fH_minus_fL is zeroed and never consumed
-        // (postStep runs only FCTStep(component=1)).
-        dt_times_fH_minus_fL.data()[full_offset] = 0.0;
-        if (i == j) continue;                       // ii captured above; no self-flux
-        const double tau = fmax(0.0, -TransportMatrix[full_offset]) / rho_edge;
-        if (tau == 0.0) continue;
-        double g_dot_dx = 0.0;
-        for (int I = 0; I < nSpace; I++)
-          g_dot_dx += gravity.data()[I]
-                    * (mesh_dof.data()[node_j * 3 + I] - mesh_dof.data()[node_i * 3 + I]);
-        // ---- gas branch (water vapor, ungated) ----
-        const double rgm_edge     = 0.5 * (w_rgm[i]     + w_rgm[j]);
-        const double rgm_edge_old = 0.5 * (w_rgm_old[i] + w_rgm_old[j]);
-        const double dPhi_g     = (u_free_dof[j]     + w_pc[j])     - (u_free_dof[i]     + w_pc[i])
-                                - rgm_edge     * g_dot_dx;
-        const double dPhi_g_old = (u_free_dof_old[j] + w_pc_old[j]) - (u_free_dof_old[i] + w_pc_old[i])
-                                - rgm_edge_old * g_dot_dx;
-        const bool   up_i_g     = (dPhi_g     <= 0.0);
-        const bool   up_i_g_old = (dPhi_g_old <= 0.0);
-        const double lam_g_up     = up_i_g     ? w_lam_g[i]     : w_lam_g[j];
-        const double lam_g_up_old = up_i_g_old ? w_lam_g_old[i] : w_lam_g_old[j];
-        const double Fg = Theta         * tau * lam_g_up     * dPhi_g
-                        + (1.0 - Theta) * tau * lam_g_up_old * dPhi_g_old;
-        // ---- aqueous branch (H2O in brine, no gate) ----
-        const double ram_edge     = 0.5 * (w_ram[i]     + w_ram[j]);
-        const double ram_edge_old = 0.5 * (w_ram_old[i] + w_ram_old[j]);
-        const double dPhi_a     = u_free_dof[j]     - u_free_dof[i]     - ram_edge     * g_dot_dx;
-        const double dPhi_a_old = u_free_dof_old[j] - u_free_dof_old[i] - ram_edge_old * g_dot_dx;
-        const bool   up_i_a     = (dPhi_a     <= 0.0);
-        const bool   up_i_a_old = (dPhi_a_old <= 0.0);
-        const double lam_a_up     = up_i_a     ? w_lam_a[i]     : w_lam_a[j];
-        const double lam_a_up_old = up_i_a_old ? w_lam_a_old[i] : w_lam_a_old[j];
-        const double Fa = Theta         * tau * lam_a_up     * dPhi_a
-                        + (1.0 - Theta) * tau * lam_a_up_old * dPhi_a_old;
-        // R_w[i] -= F_0 (the residual subtracts ith_flux_term below).  Same +sign
-        // convention as the old fL (~ +delta_phi = p_j - p_i).
-        // P1: the single-nodal-rock comp-0 water flux is RETIRED here -- it is now
-        // assembled TWO-SIDED per element-side (elementMaterialTypes[eN]) in the
-        // comp-1 element loop below (elementResidual_w + full-CSR scatter).  Keeping
-        // ith_flux_term = 0 makes this loop comp-0 ACCUMULATION-ONLY:
-        // R_w[i] = MLi*(m-mn)/dt.  (The w_* per-DOF cache above is now unused by the
-        // residual; left in place for this correctness pass, TODO: drop for speed.)
-        (void)Fg; (void)Fa;
-        // ===== Theta-part Jacobian wrt (p_i,z_i,p_j,z_j).  Mirrors comp-1 (eftest). =====
-        const double ddPhig_dpi = -1.0 - w_dpc_dp[i] - 0.5 * w_drgm_dp[i] * g_dot_dx;
-        const double ddPhig_dzi =      - w_dpc_dz[i] - 0.5 * w_drgm_dz[i] * g_dot_dx;
-        const double ddPhig_dpj = +1.0 + w_dpc_dp[j] - 0.5 * w_drgm_dp[j] * g_dot_dx;
-        const double ddPhig_dzj =      + w_dpc_dz[j] - 0.5 * w_drgm_dz[j] * g_dot_dx;
-        const double ddPhia_dpi = -1.0 - 0.5 * w_dram_dp[i] * g_dot_dx;
-        const double ddPhia_dzi =      - 0.5 * w_dram_dz[i] * g_dot_dx;
-        const double ddPhia_dpj = +1.0 - 0.5 * w_dram_dp[j] * g_dot_dx;
-        const double ddPhia_dzj =      - 0.5 * w_dram_dz[j] * g_dot_dx;
-        const double Tt = Theta * tau;
-        double dF_dpi = 0.0, dF_dzi = 0.0, dF_dpj = 0.0, dF_dzj = 0.0;
-        // gas potential part (all four DOFs)
-        dF_dpi += Tt*lam_g_up*ddPhig_dpi; dF_dzi += Tt*lam_g_up*ddPhig_dzi;
-        dF_dpj += Tt*lam_g_up*ddPhig_dpj; dF_dzj += Tt*lam_g_up*ddPhig_dzj;
-        // gas mobility part (upstream node only)
-        if (up_i_g) { dF_dpi += Tt*w_dlam_g_dp[i]*dPhi_g; dF_dzi += Tt*w_dlam_g_dz[i]*dPhi_g; }
-        else        { dF_dpj += Tt*w_dlam_g_dp[j]*dPhi_g; dF_dzj += Tt*w_dlam_g_dz[j]*dPhi_g; }
-        // aqueous potential part (all four DOFs)
-        dF_dpi += Tt*lam_a_up*ddPhia_dpi; dF_dzi += Tt*lam_a_up*ddPhia_dzi;
-        dF_dpj += Tt*lam_a_up*ddPhia_dpj; dF_dzj += Tt*lam_a_up*ddPhia_dzj;
-        // aqueous mobility part (upstream node only)
-        if (up_i_a) { dF_dpi += Tt*w_dlam_a_dp[i]*dPhi_a; dF_dzi += Tt*w_dlam_a_dz[i]*dPhi_a; }
-        else        { dF_dpj += Tt*w_dlam_a_dp[j]*dPhi_a; dF_dzj += Tt*w_dlam_a_dz[j]*dPhi_a; }
-        // P1: the comp-0 flux Jacobian is RETIRED here too -- its (0,0)/(0,1)
-        // blocks are assembled two-sided in the element loop below.  J_ii stays 0,
-        // so globalJacobian[ii] below carries only the mass diagonal MLi*dm/dt.
-        (void)dF_dpi; (void)dF_dpj; (void)dF_dzi; (void)dF_dzj;
-      }
-      mDotLow.data()[i] = ith_flux_term/MLi;
-      cflux[i] = ith_consistent_flux_term;
-      // Final per-DOF coefficient evaluations at (u_w, u_n) and (u_w_old, u_n_old):
-      //   m  -> mLow.data()[i]      (current low-order mass)
-      //   mn -> mn.data()[i]        (time-history mass for the dt difference)
-      //   dm_du_n_fct -> consumed by the (0,1) lumped-mass coupling below.
-      evaluateCoefficients_from_Se(a_rowptr.data(), a_colind.data(), rho, rho_i, beta, gravity.data(),
-                                   alpha.data()[freeDOFMaterialTypes.data()[i]],
-                                   n.data()[freeDOFMaterialTypes.data()[i]], thetaR.data()[freeDOFMaterialTypes.data()[i]], thetaSR.data()[freeDOFMaterialTypes.data()[i]], &KWs.data()[freeDOFMaterialTypes.data()[i] * nnz],
-                                   u_free_dof[i], u_dof_n.data()[node_i],
-                                   m, dm, dm_du_n_fct, f, df, df_du_n_fct, a, da, da_du_n_fct, as, Kr, dKr, dkr_du_n_fct, thetaW_tmp);
-      evaluateCoefficients_from_Se(a_rowptr.data(), a_colind.data(), rho, rho_i, beta, gravity.data(),
-                                   alpha.data()[freeDOFMaterialTypes.data()[i]],
-                                   n.data()[freeDOFMaterialTypes.data()[i]], thetaR.data()[freeDOFMaterialTypes.data()[i]], thetaSR.data()[freeDOFMaterialTypes.data()[i]], &KWs.data()[freeDOFMaterialTypes.data()[i] * nnz],
-                                   u_free_dof_old[i], u_dof_n_old.data()[node_i],
-                                   mn.data()[i], dmn, dmn_du_n_fct, fn, dfn, dfn_du_n_fct, an, dan, dan_du_n_fct, asn, Krn, dKrn, dkrn_du_n_fct, thetaW_tmp);
-      if (per_rock && node_multi[node_i]) {
-        // H2O storage on the node's pore volume W_i (Sec. 4), as the CO2
-        // storage already is: MLi * phi(first element visited) -> W_i.  At a
-        // one-rock node the two agree (up to roundoff), so they are left as is.
-        const int    mat_s = freeDOFMaterialTypes.data()[i];
-        const double s_W   = node_W[node_i] / (MLi * (thetaR.data()[mat_s] + thetaSR.data()[mat_s]));
-        m *= s_W;  dm *= s_W;  dm_du_n_fct *= s_W;  mn.data()[i] *= s_W;
-      }
-      mLow.data()[i] = m;
-      globalResidual.data()[offset_u + stride_u * i] += bc_mask.data()[i] * (MLi * (m - mn.data()[i]) / dt - ith_flux_term);
-      globalJacobian.data()[ii] += bc_mask.data()[i] * (MLi * dm / dt + J_ii) + (1.0 - bc_mask.data()[i]);
-      // (0,1) cross-block: lumped-mass contribution MLi * dm/du_n / dt on the
-      // (row_w=i, col_n=node_i) entry. This complements the per-edge
-      // dkr/du_n * max(0,-T) * delta_phi contributions wired into (row_w=i,
-      // col_n=upwind_node) inside the j-loop above. Together they make the
-      // low-order operator fully consistent with d R_w / d u_n.
-      {
-        const proteus_index_t row_w   = offset_u + stride_u * i;
-        const proteus_index_t col_n   = offset_n + stride_n * node_i;
-        proteus_csr_index_t off_wv = -1;
-        for (proteus_csr_index_t o = csrRowIndeces_Full.data()[row_w];
-             o < csrRowIndeces_Full.data()[row_w + 1]; o++) {
-          if (csrColumnOffsets_Full.data()[o] == col_n) { off_wv = o; break; }
-        }
-        if (off_wv >= 0) {
-          globalJacobian.data()[off_wv] += bc_mask.data()[i] * MLi * dm_du_n_fct / dt;
-        }
-      }
     }
     // FCT limiter execution.
     //
@@ -4565,61 +4183,35 @@ inline void exteriorNumericalFlux2(const double &bc_flux, proteus_csr_index_t ro
       dt_times_fH_minus_fL_n.data()[off] = 0.0;
     }
     std::vector<double> node_Kdiag(numDOFs_n, 0.0);
+    // Richards-style STAB=2 layout: the element loop below only builds the bare
+    // transmissibility per rock and the rocks incident to each node; the nodal
+    // closure pass and the DOF-graph loop after it assemble storage and flux.
+    //   edge_rock/edge_tau: on the comp-1 compact graph, one slot per rock that
+    //     touches edge ij, tau^r_ij = sum over rock r's elements of max(0,-T^e_ij)
+    //     (per-element clipping, as before).  2D: an edge has <= 2 elements.
+    //   node_rock_mat/cnt: the rocks of the elements incident to each node.
+    const int MAX_EDGE_ROCKS = (nSpace == 2) ? 2 : ((nSpace == 1) ? 1 : 8);
+    const int MAX_NODE_ROCKS = 16;
+    std::vector<int>    edge_rock(static_cast<size_t>(NNZ_n) * MAX_EDGE_ROCKS, -1);
+    std::vector<double> edge_tau(static_cast<size_t>(NNZ_n) * MAX_EDGE_ROCKS, 0.0);
+    std::vector<int>    node_rock_mat(static_cast<size_t>(numDOFs_n) * MAX_NODE_ROCKS, -1);
+    std::vector<int>    node_rock_cnt(numDOFs_n, 0);
 
     for (proteus_index_t eN = 0; eN < nElements_global; eN++) {
       const int    mat_eN    = elementMaterialTypes.data()[eN];
-      const double phi_eN    = thetaR.data()[mat_eN] + thetaSR.data()[mat_eN];
-      const double alpha_eN  = alpha.data()[mat_eN];
-      const double krn_end_eN = krn_end.data()[mat_eN];
-      const double n_vg_eN   = n.data()[mat_eN];
       const double *KWs_eN   = &KWs.data()[mat_eN * nnz];
-      // dm_n_du_n is no longer hoisted: when rho_n is compressible the
-      // per-DOF lumped diagonal is taken from rho_n_phi_dof, so the
-      // (1,1) lumped contribution lives inside the per-i loop below.
-      double elementResidual_n[nDOF_test_element];
-      // P1: comp-0 (H2O) two-sided water flux residual assembled in THIS element
-      // loop (replaces the single-nodal-rock DOF-graph water flux).  Its (0,0)/
-      // (0,1) Jacobian scatters directly into globalJacobian via the full CSR
-      // inside the edge loop (same mapping the DOF-graph loop used).
-      double elementResidual_w[nDOF_test_element];
+      double elementResidual_n[nDOF_test_element];   // injection source only
       double elementMass_n[nDOF_test_element];
-      double u_n_local[nDOF_trial_element];
-      double u_n_old_local[nDOF_trial_element];
-      double elementJacobian_n_n[nDOF_test_element][nDOF_trial_element];
-      double elementJacobian_n_w[nDOF_test_element][nDOF_trial_element];
-      // P1 (Richards-style block assembly): the comp-0 (H2O) water-flux
-      // Jacobian collects into dedicated element arrays and scatters via the
-      // framework's (0,0)/(0,1) block CSR maps (csr*_w_w / csr*_w_n) with the
-      // element-local eN_i_j offset -- EXACTLY mirroring the comp-1 (1,1)/(1,0)
-      // scatter below and Richards.h's direct globalJacobian[ij] write.  This
-      // replaces the old Full-CSR column SEARCH (col==col_n_j ...), which
-      // silently dropped the (0,1) off-diagonal water<-neighbor-z coupling when
-      // the hand-computed column index didn't match the matrix layout (the
-      // "structural misses" in the FD Jacobian probe -> stalled Newton).
-      double elementJacobian_w_w[nDOF_test_element][nDOF_trial_element];
-      double elementJacobian_w_n[nDOF_test_element][nDOF_trial_element];
-      // elementTransport_n collects the mobility-free gas transmissibility
-      //   tau_ij = int K . grad N_j . grad N_i dV
-      // consumed by the post-element-loop upwind potential-flux edge pass.
-      // NO rho_n, NO k_rn, NO p_c factors -- those go into lambda_up and
-      // delta_Phi at the edge level.
+      // elementTransport_n collects the bare transmissibility
+      //   T^e_ij = int K . grad N_j . grad N_i dV
+      // (no density, mobility or p_c: those enter at the edge in the DOF-graph loop).
       double elementTransport_n[nDOF_test_element][nDOF_trial_element];
       const proteus_index_t eN_nDOF_trial_element = eN * nDOF_trial_element;
       for (int i = 0; i < nDOF_test_element; i++) {
         elementResidual_n[i] = 0.0;
-        elementResidual_w[i] = 0.0;
         elementMass_n[i]     = 0.0;
-        for (int j = 0; j < nDOF_trial_element; j++) {
-          elementJacobian_n_n[i][j] = 0.0;
-          elementJacobian_n_w[i][j] = 0.0;
-          elementJacobian_w_w[i][j] = 0.0;
-          elementJacobian_w_n[i][j] = 0.0;
-          elementTransport_n[i][j]  = 0.0;
-        }
-      }
-      for (int j = 0; j < nDOF_trial_element; j++) {
-        u_n_local[j]     = u_dof_n.data()[u_l2g_n.data()[eN_nDOF_trial_element + j]];
-        u_n_old_local[j] = u_dof_n_old.data()[u_l2g_n.data()[eN_nDOF_trial_element + j]];
+        for (int j = 0; j < nDOF_trial_element; j++)
+          elementTransport_n[i][j] = 0.0;
       }
       for (int k = 0; k < nQuadraturePoints_element; k++) {
         double jac[nSpace * nSpace], jacDet, jacInv[nSpace * nSpace], x_q, y_q, z_q;
@@ -4657,36 +4249,17 @@ inline void exteriorNumericalFlux2(const double &bc_flux, proteus_csr_index_t ro
         }
       } // end QP loop
 
-      // -------- Lumped mass: ML_n[i] * (m_c - mc_old)/dt on the diagonal. --------
-      // Applied at element level so it sums to the global lumped mass.
-      // Compositional (p,z): m_c = (phi*N)*z, with phi*N (and d/dz, d/dp) taken
-      // from the lumped projections rho_n_phi_dof / dphiN_dz_dof / dphiN_dp_dof.
-      //   dm_c/dz = phi*N + z*phi*dN/dz      (1,1) diagonal
-      //   dm_c/dp = z*phi*dN/dp              (1,0) diagonal
-      // Accumulation Jacobian formulas FD-verified in kernel_math_test.cpp (kmtest).
+      // -------- Injection source (CO2 row only). --------
       for (int i = 0; i < nDOF_test_element; i++) {
-        const proteus_index_t gi        = u_l2g_n.data()[eN * nDOF_test_element + i];   // comp-1 DOF
-        node_Kdiag[gi]        += fmax(0.0, elementTransport_n[i][i]);          // K-weighted nodal conductance
-        const double phiN_i    = rho_n_phi_dof[gi];       // lumped phi*N (current)
-        const double phiN_old_i= rho_n_phi_dof_old[gi];   // lumped phi*N (t^n)
-        const double z_i       = u_n_local[i];
-        const double m_n_loc     = phiN_i     * z_i;                // m_c
-        const double m_n_old_loc = phiN_old_i * u_n_old_local[i];   // m_c_old
-        elementResidual_n[i]      += elementMass_n[i] * (m_n_loc - m_n_old_loc) / dt;
-        if (have_gas_budget)
-          gas_budget_node.data()[0 * numDOFs_n + gi] += elementMass_n[i] * (m_n_loc - m_n_old_loc) / dt;
-        // (1,1): dm_c/dz = phi*N + z*phi*dN/dz.
-        elementJacobian_n_n[i][i] += elementMass_n[i] * (phiN_i + z_i * dphiN_dz_dof[gi]) / dt;
-        // (1,0): dm_c/dp = z*phi*dN/dp.
-        elementJacobian_n_w[i][i] += elementMass_n[i] * (z_i * dphiN_dp_dof[gi]) / dt;
+        const proteus_index_t gi = u_l2g_n.data()[eN * nDOF_test_element + i];   // comp-1 DOF
+        node_Kdiag[gi] += fmax(0.0, elementTransport_n[i][i]);          // K-weighted nodal conductance
         if (inj_point_mode == 0) {
-          const double Q_inj_n    = injection_dof.data()[gi];
-          elementResidual_n[i]   -= elementMass_n[i] * Q_inj_n;
+          const double Q_inj_n  = injection_dof.data()[gi];
+          elementResidual_n[i] -= elementMass_n[i] * Q_inj_n;
           if (have_gas_budget)
             gas_budget_node.data()[3 * numDOFs_n + gi] -= elementMass_n[i] * Q_inj_n;
         }
       }
-
       if (inj_point_mode == 1) {
         for (int p = 0; p < inj_n_ports; p++) {
           if (inj_element.data()[p] == eN && inj_rate.data()[p] != 0.0) {
@@ -4703,371 +4276,273 @@ inline void exteriorNumericalFlux2(const double &bc_flux, proteus_csr_index_t ro
         }
       }
 
-      {
-        const double S_wr_eN     = thetaR.data()[mat_eN] / phi_eN;
-        const double one_m_Sr_eN = 1.0 - S_wr_eN;
-        const double Se_trap_L4415 = 1.0 - S_gr.data()[mat_eN] / one_m_Sr_eN;  // gas-only residual trapping
-        // Capillary entry pressure of THIS element's rock, p_d_e = 1/alpha [head].
-        // The barrier below charges the gas flux the entry-pressure JUMP
-        // (p_d_e - p_d_coarsest_neighbor) when gas crosses an edge INTO this
-        // element from a coarser-medium (lower p_d) node.
-        const double p_d_e = (alpha_eN > 0.0) ? (1.0 / alpha_eN) : 0.0;
-        // P2 (compositional): per-node closure for the TWO-PHASE CO2 edge flux
-        //   F_1 = F_g + F_a,  F_g = tau*lam_g_up*gate*dPhi_g,  F_a = tau*lam_a_up*dPhi_a
-        //   lam_g = (krn_end/mu_n)*rho_g*Y*krn,   lam_a = rho_a*X*krw   (molar)
-        //   dPhi_g = d(p+pc) - rho_g_mass_edge*g.dx,  dPhi_a = dp - rho_a_mass_edge*g.dx
-        // All flash-derived; FD-verified in edge_flux_test.cpp.
-        proteus_index_t gN_e[nDOF_trial_element];   // mesh-node id (p, geometry)
-        proteus_index_t zN_e[nDOF_trial_element];   // comp-1 z-DOF
-        double uw_e[nDOF_trial_element],   uw_old_e[nDOF_trial_element];
-        double pc_e[nDOF_trial_element],   pc_old_e[nDOF_trial_element];
-        double dpc_dp_e[nDOF_trial_element], dpc_dz_e[nDOF_trial_element];
-        double lam_g_e[nDOF_trial_element], lam_a_e[nDOF_trial_element];
-        double lam_g_old_e[nDOF_trial_element], lam_a_old_e[nDOF_trial_element];
-        double dlam_g_dp_e[nDOF_trial_element], dlam_g_dz_e[nDOF_trial_element];
-        double dlam_a_dp_e[nDOF_trial_element], dlam_a_dz_e[nDOF_trial_element];
-        // P1: H2O-weighted molar mobilities for the two-sided comp-0 water flux.
-        // lam_g^w = cg*rho_g*(1-Y)*krn, lam_a^w = rho_a*(1-X)*krw -- same flash /
-        // krn / krw primitives as the CO2 mobilities, weights flipped Y->(1-Y),
-        // X->(1-X), no gate.  FD-verified in comp0_elem_test.cpp (c0etest).
-        double lwg_e[nDOF_trial_element], lwa_e[nDOF_trial_element];
-        double lwg_old_e[nDOF_trial_element], lwa_old_e[nDOF_trial_element];
-        double dlwg_dp_e[nDOF_trial_element], dlwg_dz_e[nDOF_trial_element];
-        double dlwa_dp_e[nDOF_trial_element], dlwa_dz_e[nDOF_trial_element];
-        double rgm_e[nDOF_trial_element], ram_e[nDOF_trial_element];
-        double rgm_old_e[nDOF_trial_element], ram_old_e[nDOF_trial_element];
-        double drgm_dp_e[nDOF_trial_element], drgm_dz_e[nDOF_trial_element];
-        double dram_dp_e[nDOF_trial_element], dram_dz_e[nDOF_trial_element];
-        double Sg_e[nDOF_trial_element], Sg_old_e[nDOF_trial_element];
-        double dSg_dp_e[nDOF_trial_element], dSg_dz_e[nDOF_trial_element];
-        double dlg_dz_o[nDOF_trial_element], dla_dz_o[nDOF_trial_element], dpc_dz_o[nDOF_trial_element]; // old-time z-derivs for lagged graph viscosity
-        const double cg_eN  = krn_end_eN / mu_n;
-        const double dMm_e  = ::m_comp_co2::eos::M_CO2_KG - ::m_comp_co2::eos::M_H2O_KG;
-        for (int a = 0; a < nDOF_trial_element; a++) {
-          const proteus_index_t gN = u_l2g.data()[eN_nDOF_trial_element + a];      // mesh node: p + geometry
-          const proteus_index_t zN = u_l2g_n.data()[eN_nDOF_trial_element + a];    // comp-1 z-DOF
-          gN_e[a]      = gN;
-          zN_e[a]      = zN;
-          const double p_a   = u_dof.data()[gN];
-          const double z_a   = u_dof_n.data()[zN];        // u_n = z (compositional)
-          const double p_a_o = u_dof_old.data()[gN];
-          const double z_a_o = u_dof_n_old.data()[zN];
-          uw_e[a] = p_a;  uw_old_e[a] = p_a_o;
-          // --- current iterate: flash + closures ---
-          const double p_cl = fmax(p_a, 1.0e2);
-          ::m_comp_co2::flash::FlashState f =
-              ::m_comp_co2::flash::flashPZ(p_cl, z_a, T_C_member, m_NaCl_member, ::m_comp_co2::flash::EPS_Z, immiscible_member);
-          // Gas saturation of THIS element's rock at the vertex: the per-rock
-          // closure's S_r at interface nodes, the flash's S_g elsewhere.
-          double Sg_v = f.S_g, dSg_dp_v = f.dS_g_dp, dSg_dz_v = f.dS_g_dz;
-          if (per_rock && node_multi[zN]) {
-            const proteus_index_t o = zN * nRock + mat_eN;
-            Sg_v = rS[o];  dSg_dp_v = rS_dp[o];  dSg_dz_v = rS_dz[o];
-          }
-          Sg_e[a] = Sg_v;  dSg_dp_e[a] = dSg_dp_v;  dSg_dz_e[a] = dSg_dz_v;
-          const double Sa = 1.0 - Sg_v;
-          const double Se_raw = (Sa - S_wr_eN) / one_m_Sr_eN;
-          double Se, dSe_dp, dSe_dz;
-          if (Se_raw <= 0.0)      { Se = 0.0; dSe_dp = 0.0; dSe_dz = 0.0; }
-          else if (Se_raw >= 1.0) { Se = 1.0; dSe_dp = 0.0; dSe_dz = 0.0; }
-          else { Se = Se_raw; dSe_dp = -dSg_dp_v/one_m_Sr_eN; dSe_dz = -dSg_dz_v/one_m_Sr_eN; }
-          double krn=0,dkrn=0,krw=0,dkrw=0,thW=0,DthW=0,pc=0,dpc_dSe=0,d2pc=0;
-          if (PSK_TYPE_member == 1) {
-            proteus::m_comp_co2::psk::bc_kr_nonwetting_from_Se(Se, alpha_eN, n_vg_eN, krn, dkrn, Se_trap_L4415);
-            proteus::m_comp_co2::psk::bc_wetting_from_Se(Se, alpha_eN, n_vg_eN, thetaR.data()[mat_eN], thetaSR.data()[mat_eN], thW, DthW, krw, dkrw);
-            proteus::m_comp_co2::psk::bc_pc_from_Se(Se, alpha_eN, n_vg_eN, bc_Se_min.data()[mat_eN], pc, dpc_dSe, d2pc);
-          } else {
-            proteus::m_comp_co2::psk::vgm_kr_nonwetting_from_Se(Se, alpha_eN, n_vg_eN, krn, dkrn, Se_trap_L4415);
-            proteus::m_comp_co2::psk::vgm_wetting_from_Se(Se, alpha_eN, n_vg_eN, thetaR.data()[mat_eN], thetaSR.data()[mat_eN], thW, DthW, krw, dkrw);
-            proteus::m_comp_co2::psk::vgm_pc_from_Se(Se, alpha_eN, n_vg_eN, pc, dpc_dSe, d2pc);
-          }
-          pc_e[a] = pc;  dpc_dp_e[a] = dpc_dSe*dSe_dp;  dpc_dz_e[a] = dpc_dSe*dSe_dz;
-          const double Mg = f.Y*::m_comp_co2::eos::M_CO2_KG + (1.0-f.Y)*::m_comp_co2::eos::M_H2O_KG;
-          const double Ma = f.X*::m_comp_co2::eos::M_CO2_KG + (1.0-f.X)*::m_comp_co2::eos::M_H2O_KG;
-          rgm_e[a] = f.rho_g*Mg;  ram_e[a] = f.rho_a*Ma;
-          drgm_dp_e[a] = f.drho_g_dp*Mg + f.rho_g*f.dY_dp*dMm_e;  drgm_dz_e[a] = f.rho_g*f.dY_dz*dMm_e;
-          dram_dp_e[a] = f.drho_a_dp*Ma + f.rho_a*f.dX_dp*dMm_e;  dram_dz_e[a] = f.drho_a_dz*Ma + f.rho_a*f.dX_dz*dMm_e;
-          // molar mobilities lam_g = cg*rho_g*Y*krn, lam_a = rho_a*X*krw
-          lam_g_e[a]     = cg_eN*f.rho_g*f.Y*krn;
-          dlam_g_dp_e[a] = cg_eN*(f.drho_g_dp*f.Y*krn + f.rho_g*f.dY_dp*krn + f.rho_g*f.Y*dkrn*dSe_dp);
-          dlam_g_dz_e[a] = cg_eN*(                       f.rho_g*f.dY_dz*krn + f.rho_g*f.Y*dkrn*dSe_dz);
-          lam_a_e[a]     = f.rho_a*f.X*krw;
-          dlam_a_dp_e[a] = f.drho_a_dp*f.X*krw + f.rho_a*f.dX_dp*krw + f.rho_a*f.X*dkrw*dSe_dp;
-          dlam_a_dz_e[a] = f.drho_a_dz*f.X*krw + f.rho_a*f.dX_dz*krw + f.rho_a*f.X*dkrw*dSe_dz;
-          // P1: H2O-weighted siblings (1-Y),(1-X) -- same krn/krw/dSe, no gate.
-          {
-            const double yw=1.0-f.Y, dyw_dp=-f.dY_dp, dyw_dz=-f.dY_dz;
-            const double xw=1.0-f.X, dxw_dp=-f.dX_dp, dxw_dz=-f.dX_dz;
-            lwg_e[a]     = cg_eN*f.rho_g*yw*krn;
-            dlwg_dp_e[a] = cg_eN*(f.drho_g_dp*yw*krn + f.rho_g*dyw_dp*krn + f.rho_g*yw*dkrn*dSe_dp);
-            dlwg_dz_e[a] = cg_eN*(                      f.rho_g*dyw_dz*krn + f.rho_g*yw*dkrn*dSe_dz);
-            lwa_e[a]     = f.rho_a*xw*krw;
-            dlwa_dp_e[a] = f.drho_a_dp*xw*krw + f.rho_a*dxw_dp*krw + f.rho_a*xw*dkrw*dSe_dp;
-            dlwa_dz_e[a] = f.drho_a_dz*xw*krw + f.rho_a*dxw_dz*krw + f.rho_a*xw*dkrw*dSe_dz;
-          }
-          // Slab-averaged closure: this rock's k_rn, k_rw, p_c at the vertex
-          // from the closure cache, replacing their values from S_r.
-          if (per_rock && node_multi[zN] && node_ve[zN]) {
-            const int o = zN * nRock + mat_eN;
-            const double kn = rKn[o], kn_p = rKn_dp[o], kn_z = rKn_dz[o];
-            const double kw = rKw[o], kw_p = rKw_dp[o], kw_z = rKw_dz[o];
-            pc_e[a] = rPc[o];  dpc_dp_e[a] = rPc_dp[o];  dpc_dz_e[a] = rPc_dz[o];
-            lam_g_e[a]     = cg_eN*f.rho_g*f.Y*kn;
-            dlam_g_dp_e[a] = cg_eN*(f.drho_g_dp*f.Y*kn + f.rho_g*f.dY_dp*kn + f.rho_g*f.Y*kn_p);
-            dlam_g_dz_e[a] = cg_eN*(                     f.rho_g*f.dY_dz*kn + f.rho_g*f.Y*kn_z);
-            lam_a_e[a]     = f.rho_a*f.X*kw;
-            dlam_a_dp_e[a] = f.drho_a_dp*f.X*kw + f.rho_a*f.dX_dp*kw + f.rho_a*f.X*kw_p;
-            dlam_a_dz_e[a] = f.drho_a_dz*f.X*kw + f.rho_a*f.dX_dz*kw + f.rho_a*f.X*kw_z;
-            const double yw=1.0-f.Y, dyw_dp=-f.dY_dp, dyw_dz=-f.dY_dz;
-            const double xw=1.0-f.X, dxw_dp=-f.dX_dp, dxw_dz=-f.dX_dz;
-            lwg_e[a]     = cg_eN*f.rho_g*yw*kn;
-            dlwg_dp_e[a] = cg_eN*(f.drho_g_dp*yw*kn + f.rho_g*dyw_dp*kn + f.rho_g*yw*kn_p);
-            dlwg_dz_e[a] = cg_eN*(                    f.rho_g*dyw_dz*kn + f.rho_g*yw*kn_z);
-            lwa_e[a]     = f.rho_a*xw*kw;
-            dlwa_dp_e[a] = f.drho_a_dp*xw*kw + f.rho_a*dxw_dp*kw + f.rho_a*xw*kw_p;
-            dlwa_dz_e[a] = f.drho_a_dz*xw*kw + f.rho_a*dxw_dz*kw + f.rho_a*xw*kw_z;
-          }
-          // --- old time level (frozen; feeds the (1-Theta) part, no derivatives) ---
-          const double p_cl_o = fmax(p_a_o, 1.0e2);
-          ::m_comp_co2::flash::FlashState fo =
-              ::m_comp_co2::flash::flashPZ(p_cl_o, z_a_o, T_C_member, m_NaCl_member, ::m_comp_co2::flash::EPS_Z, immiscible_member);
-          double Sg_v_o = fo.S_g, dSg_dz_v_o = fo.dS_g_dz;
-          if (per_rock && node_multi[zN]) {
-            const proteus_index_t o = zN * nRock + mat_eN;
-            Sg_v_o = rS_o[o];  dSg_dz_v_o = rS_dz_o[o];
-          }
-          Sg_old_e[a] = Sg_v_o;
-          const double Sa_o = 1.0 - Sg_v_o;
-          const double Se_o_raw = (Sa_o - S_wr_eN) / one_m_Sr_eN;
-          const double Se_o = Se_o_raw <= 0.0 ? 0.0 : (Se_o_raw >= 1.0 ? 1.0 : Se_o_raw);
-          double krn_o=0,dkrn_o=0,krw_o=0,dkrw_o=0,thW_o=0,DthW_o=0,pc_o=0,dpc_o=0,d2pc_o=0;
-          if (PSK_TYPE_member == 1) {
-            proteus::m_comp_co2::psk::bc_kr_nonwetting_from_Se(Se_o, alpha_eN, n_vg_eN, krn_o, dkrn_o, Se_trap_L4415);
-            proteus::m_comp_co2::psk::bc_wetting_from_Se(Se_o, alpha_eN, n_vg_eN, thetaR.data()[mat_eN], thetaSR.data()[mat_eN], thW_o, DthW_o, krw_o, dkrw_o);
-            proteus::m_comp_co2::psk::bc_pc_from_Se(Se_o, alpha_eN, n_vg_eN, bc_Se_min.data()[mat_eN], pc_o, dpc_o, d2pc_o);
-          } else {
-            proteus::m_comp_co2::psk::vgm_kr_nonwetting_from_Se(Se_o, alpha_eN, n_vg_eN, krn_o, dkrn_o, Se_trap_L4415);
-            proteus::m_comp_co2::psk::vgm_wetting_from_Se(Se_o, alpha_eN, n_vg_eN, thetaR.data()[mat_eN], thetaSR.data()[mat_eN], thW_o, DthW_o, krw_o, dkrw_o);
-            proteus::m_comp_co2::psk::vgm_pc_from_Se(Se_o, alpha_eN, n_vg_eN, pc_o, dpc_o, d2pc_o);
-          }
-          pc_old_e[a] = pc_o;
-          const double Mg_o = fo.Y*::m_comp_co2::eos::M_CO2_KG + (1.0-fo.Y)*::m_comp_co2::eos::M_H2O_KG;
-          const double Ma_o = fo.X*::m_comp_co2::eos::M_CO2_KG + (1.0-fo.X)*::m_comp_co2::eos::M_H2O_KG;
-          rgm_old_e[a] = fo.rho_g*Mg_o;  ram_old_e[a] = fo.rho_a*Ma_o;
-          lam_g_old_e[a] = cg_eN*fo.rho_g*fo.Y*krn_o;
-          lam_a_old_e[a] = fo.rho_a*fo.X*krw_o;
-          lwg_old_e[a]   = cg_eN*fo.rho_g*(1.0-fo.Y)*krn_o;   // P1: H2O old-time
-          lwa_old_e[a]   = fo.rho_a*(1.0-fo.X)*krw_o;
-          const double dSe_o = (Se_o_raw>0.0 && Se_o_raw<1.0) ? -dSg_dz_v_o/one_m_Sr_eN : 0.0;
-          dlg_dz_o[a] = cg_eN*(fo.rho_g*fo.dY_dz*krn_o + fo.rho_g*fo.Y*dkrn_o*dSe_o);
-          dla_dz_o[a] = fo.drho_a_dz*fo.X*krw_o + fo.rho_a*fo.dX_dz*krw_o + fo.rho_a*fo.X*dkrw_o*dSe_o;
-          dpc_dz_o[a] = dpc_o*dSe_o;
-          if (per_rock && node_multi[zN] && node_ve[zN]) {
-            const int o = zN * nRock + mat_eN;
-            const double kn = rKn_o[o], kn_z = rKn_dz_o[o], kw = rKw_o[o], kw_z = rKw_dz_o[o];
-            pc_old_e[a]    = rPc_o[o];
-            lam_g_old_e[a] = cg_eN*fo.rho_g*fo.Y*kn;
-            lam_a_old_e[a] = fo.rho_a*fo.X*kw;
-            lwg_old_e[a]   = cg_eN*fo.rho_g*(1.0-fo.Y)*kn;
-            lwa_old_e[a]   = fo.rho_a*(1.0-fo.X)*kw;
-            dlg_dz_o[a] = cg_eN*(fo.rho_g*fo.dY_dz*kn + fo.rho_g*fo.Y*kn_z);
-            dla_dz_o[a] = fo.drho_a_dz*fo.X*kw + fo.rho_a*fo.dX_dz*kw + fo.rho_a*fo.X*kw_z;
-            dpc_dz_o[a] = rPc_dz_o[o];
-          }
+      // -------- Per-rock transmissibility and node-rock incidence. --------
+      for (int i = 0; i < nDOF_test_element; i++) {
+        const proteus_index_t zi = u_l2g_n.data()[eN_nDOF_trial_element + i];
+        int k = 0;
+        while (k < node_rock_cnt[zi] && node_rock_mat[zi * MAX_NODE_ROCKS + k] != mat_eN) k++;
+        if (k == node_rock_cnt[zi]) {
+          if (k == MAX_NODE_ROCKS)
+            throw std::runtime_error("m_comp_co2: more rocks at a node than MAX_NODE_ROCKS");
+          node_rock_mat[zi * MAX_NODE_ROCKS + k] = mat_eN;
+          node_rock_cnt[zi]++;
         }
-        // Edge pair flux. tau^e is symmetric and lambda_up picks the same
-        // physical upstream node for (i,j) and (j,i), so F^e_ij = -F^e_ji
-        // (per-element conservation; summing the <=2 elements sharing an edge
-        // reconstructs the full two-sided edge flux).
-        for (int i = 0; i < nDOF_test_element; i++) {
-          for (int j = 0; j < nDOF_trial_element; j++) {
-            if (i == j) continue;
-            const double tau = fmax(0.0, -elementTransport_n[i][j]);
-            if (tau == 0.0) continue;
-            double g_dot_dx = 0.0;
-            for (int I = 0; I < nSpace; I++) {
-              g_dot_dx += gravity.data()[I] * (mesh_dof.data()[gN_e[j] * 3 + I]
-                                             - mesh_dof.data()[gN_e[i] * 3 + I]);
-            }
-            // ===================== GAS branch (free CO2, gated) ================
-            // lam_g = rho_g*Y*krn*krn_end/mu_n ; dPhi_g = d(p+pc) - rho_g_mass*g.dx
-            const double rgm_edge     = 0.5 * (rgm_e[i]     + rgm_e[j]);
-            const double rgm_edge_old = 0.5 * (rgm_old_e[i] + rgm_old_e[j]);
-            const double dPhi_g     = (uw_e[j]     + pc_e[j])     - (uw_e[i]     + pc_e[i])
-                                    - rgm_edge     * g_dot_dx;
-            const double dPhi_g_old = (uw_old_e[j] + pc_old_e[j]) - (uw_old_e[i] + pc_old_e[i])
-                                    - rgm_edge_old * g_dot_dx;
-            const bool   up_i_g     = (dPhi_g     <= 0.0);
-            const bool   up_i_g_old = (dPhi_g_old <= 0.0);
-            const double lam_g_up     = up_i_g     ? lam_g_e[i]     : lam_g_e[j];
-            const double lam_g_up_old = up_i_g_old ? lam_g_old_e[i] : lam_g_old_e[j];
-            // GATE-FREE gas branch -- the capillary entry-pressure valve is DELETED.
-            // With one z (hence one S_g) per node, a node shared by several rocks
-            // does not represent the capillary-pressure jump; see
-            // Z_ACROSS_ROCK_INTERFACES.md.  No node_pd_min / node_Sn_max valve, no
-            // gate Jacobian, no smoothstep.
-            const double Fg = Theta         * tau * lam_g_up     * dPhi_g
-                            + (1.0 - Theta) * tau * lam_g_up_old * dPhi_g_old;
-            // ================= AQUEOUS branch (dissolved CO2, no gate) =========
-            // lam_a = rho_a*X*krw ; dPhi_a = dp - rho_a_mass*g.dx
-            const double ram_edge     = 0.5 * (ram_e[i]     + ram_e[j]);
-            const double ram_edge_old = 0.5 * (ram_old_e[i] + ram_old_e[j]);
-            const double dPhi_a     = uw_e[j]     - uw_e[i]     - ram_edge     * g_dot_dx;
-            const double dPhi_a_old = uw_old_e[j] - uw_old_e[i] - ram_edge_old * g_dot_dx;
-            const bool   up_i_a     = (dPhi_a     <= 0.0);
-            const bool   up_i_a_old = (dPhi_a_old <= 0.0);
-            const double lam_a_up     = up_i_a     ? lam_a_e[i]     : lam_a_e[j];
-            const double lam_a_up_old = up_i_a_old ? lam_a_old_e[i] : lam_a_old_e[j];
-            const double Fa = Theta         * tau * lam_a_up     * dPhi_a
-                            + (1.0 - Theta) * tau * lam_a_up_old * dPhi_a_old;
-            // R_n[i] -= F_g + F_a.
-            elementResidual_n[i] -= Fg + Fa;
-            if (have_gas_budget)
-              gas_budget_node.data()[1 * numDOFs_n + zN_e[i]] -= Fg + Fa;
-            diag_sumF += Fg + Fa;
-            diag_absF += std::fabs(Fg + Fa);
-            // ===== Theta-part Jacobian wrt (p_i,z_i,p_j,z_j). FD-verified. =====
-            const double ddPhig_dpi = -1.0 - dpc_dp_e[i] - 0.5 * drgm_dp_e[i] * g_dot_dx;
-            const double ddPhig_dzi =      - dpc_dz_e[i] - 0.5 * drgm_dz_e[i] * g_dot_dx;
-            const double ddPhig_dpj = +1.0 + dpc_dp_e[j] - 0.5 * drgm_dp_e[j] * g_dot_dx;
-            const double ddPhig_dzj =      + dpc_dz_e[j] - 0.5 * drgm_dz_e[j] * g_dot_dx;
-            const double ddPhia_dpi = -1.0 - 0.5 * dram_dp_e[i] * g_dot_dx;
-            const double ddPhia_dzi =      - 0.5 * dram_dz_e[i] * g_dot_dx;
-            const double ddPhia_dpj = +1.0 - 0.5 * dram_dp_e[j] * g_dot_dx;
-            const double ddPhia_dzj =      - 0.5 * dram_dz_e[j] * g_dot_dx;
-            const double Tt = Theta * tau;
-            double dF_dpi = 0.0, dF_dzi = 0.0, dF_dpj = 0.0, dF_dzj = 0.0;
-            // gas potential part (all four DOFs) -- gate-free
-            dF_dpi += Tt*lam_g_up*ddPhig_dpi; dF_dzi += Tt*lam_g_up*ddPhig_dzi;
-            dF_dpj += Tt*lam_g_up*ddPhig_dpj; dF_dzj += Tt*lam_g_up*ddPhig_dzj;
-            // gas mobility part (upstream node only)
-            if (up_i_g) { dF_dpi += Tt*dlam_g_dp_e[i]*dPhi_g; dF_dzi += Tt*dlam_g_dz_e[i]*dPhi_g; }
-            else        { dF_dpj += Tt*dlam_g_dp_e[j]*dPhi_g; dF_dzj += Tt*dlam_g_dz_e[j]*dPhi_g; }
-            // (gate Jacobian removed with the gate)
-            // aqueous potential part (all four DOFs)
-            dF_dpi += Tt*lam_a_up*ddPhia_dpi; dF_dzi += Tt*lam_a_up*ddPhia_dzi;
-            dF_dpj += Tt*lam_a_up*ddPhia_dpj; dF_dzj += Tt*lam_a_up*ddPhia_dzj;
-            // aqueous mobility part (upstream node only)
-            if (up_i_a) { dF_dpi += Tt*dlam_a_dp_e[i]*dPhi_a; dF_dzi += Tt*dlam_a_dz_e[i]*dPhi_a; }
-            else        { dF_dpj += Tt*dlam_a_dp_e[j]*dPhi_a; dF_dzj += Tt*dlam_a_dz_e[j]*dPhi_a; }
-            // dR_n[i]/dx = -dF/dx.  (1,1) = z columns, (1,0) = p columns.
-            elementJacobian_n_n[i][i] += -dF_dzi;
-            elementJacobian_n_n[i][j] += -dF_dzj;
-            elementJacobian_n_w[i][i] += -dF_dpi;
-            elementJacobian_n_w[i][j] += -dF_dpj;
-            // ===== P1: comp-0 (H2O) two-sided water flux  F_0^e = F_g^w + F_a^w.
-            // Reuses THIS edge's dPhi_g/dPhi_a/tau and the SAME upstream switches
-            // (phase potentials are composition-independent); only the mobilities
-            // change to the H2O weights lwg=cg*rho_g*(1-Y)*krn, lwa=rho_a*(1-X)*krw.
-            // NO gate (matches the verified comp-0 kernel c0test/c0etest; the
-            // (1-Y) gas branch is water vapor ~ 0 anyway).  R_w[i] -= F_0^e and the
-            // (0,0)/(0,1) Jacobian scatter into comp-0 rows via the full CSR -- the
-            // SAME mapping the retired single-nodal DOF-graph water loop used.  The
-            // water MASS + Dirichlet identity stay in the DOF-graph accumulation.
-            {
-              const double lwg_up     = up_i_g     ? lwg_e[i]     : lwg_e[j];
-              const double lwg_up_old = up_i_g_old ? lwg_old_e[i] : lwg_old_e[j];
-              const double lwa_up     = up_i_a     ? lwa_e[i]     : lwa_e[j];
-              const double lwa_up_old = up_i_a_old ? lwa_old_e[i] : lwa_old_e[j];
-              const double Fwg = Theta         * tau * lwg_up     * dPhi_g
-                               + (1.0 - Theta) * tau * lwg_up_old * dPhi_g_old;
-              const double Fwa = Theta         * tau * lwa_up     * dPhi_a
-                               + (1.0 - Theta) * tau * lwa_up_old * dPhi_a_old;
-              elementResidual_w[i] -= Fwg + Fwa;
-              // Theta-part Jacobian wrt (p_i,z_i,p_j,z_j) (gate=1, no gate deriv).
-              double dFw_dpi=0.0, dFw_dzi=0.0, dFw_dpj=0.0, dFw_dzj=0.0;
-              dFw_dpi += Tt*lwg_up*ddPhig_dpi; dFw_dzi += Tt*lwg_up*ddPhig_dzi;
-              dFw_dpj += Tt*lwg_up*ddPhig_dpj; dFw_dzj += Tt*lwg_up*ddPhig_dzj;
-              if (up_i_g) { dFw_dpi += Tt*dlwg_dp_e[i]*dPhi_g; dFw_dzi += Tt*dlwg_dz_e[i]*dPhi_g; }
-              else        { dFw_dpj += Tt*dlwg_dp_e[j]*dPhi_g; dFw_dzj += Tt*dlwg_dz_e[j]*dPhi_g; }
-              dFw_dpi += Tt*lwa_up*ddPhia_dpi; dFw_dzi += Tt*lwa_up*ddPhia_dzi;
-              dFw_dpj += Tt*lwa_up*ddPhia_dpj; dFw_dzj += Tt*lwa_up*ddPhia_dzj;
-              if (up_i_a) { dFw_dpi += Tt*dlwa_dp_e[i]*dPhi_a; dFw_dzi += Tt*dlwa_dz_e[i]*dPhi_a; }
-              else        { dFw_dpj += Tt*dlwa_dp_e[j]*dPhi_a; dFw_dzj += Tt*dlwa_dz_e[j]*dPhi_a; }
-              // Richards-style block scatter: accumulate into the element
-              // (0,0)/(0,1) arrays; the end-of-element loop loads them into the
-              // global Jacobian via the framework's csr*_w_w / csr*_w_n block
-              // maps (eN_i_j offset), so the off-diagonal water<-neighbor-z
-              // slot is ALWAYS hit (no column search, no dropped coupling).
-              // Dirichlet mask uses the comp-0 free-DOF tag of the test node.
-              const proteus_index_t fi = r_l2g.data()[eN_nDOF_trial_element + i];
-              const double mwi = bc_mask.data()[fi];
-              elementJacobian_w_w[i][i] += mwi * (-dFw_dpi);
-              elementJacobian_w_w[i][j] += mwi * (-dFw_dpj);
-              elementJacobian_w_n[i][i] += mwi * (-dFw_dzi);
-              elementJacobian_w_n[i][j] += mwi * (-dFw_dzj);
-            }
-            // Consistent STAB=2: lagged, PHASE-SPLIT graph viscosity on z.
-            // Split into a GAS part and an AQUEOUS (dissolved-CO2) part so each
-            // is gated like the flux branch it stabilizes:
-            //   * gas part   -> multiplied by gate_old, so it vanishes across a
-            //     sand->seal entry-pressure jump and does NOT diffuse free CO2
-            //     through the seal (gas pools & spreads laterally as intended).
-            //   * aqueous part -> NOT gated.  The aqueous flux Fa = tau*lam_a*dPhi_a
-            //     has no gate (dissolved CO2 freely crosses the interface with the
-            //     brine), so its stabilization must stay ON across interfaces too.
-            //     Gating it (the old `*gate_old` on the whole dvg) switched off all
-            //     z-dissipation exactly at sand interfaces, leaving the ungated
-            //     aqueous advection unstabilized -> interface-aligned z (=> c)
-            //     fingers in the dissolved tongues.  This split removes them while
-            //     preserving the seal barrier for the gas.
-            // Old-time coeff => constant in Newton => the +d/-d Jacobian is exact;
-            // antisymmetric => global CO2 mass conserved.
-            const double si_g = std::fabs(dlg_dz_o[i])*std::fabs(dPhi_g_old)
-                              + std::fabs(lam_g_old_e[i])*std::fabs(dpc_dz_o[i]);
-            const double si_a = std::fabs(dla_dz_o[i])*std::fabs(dPhi_a_old);
-            const double sj_g = std::fabs(dlg_dz_o[j])*std::fabs(dPhi_g_old)
-                              + std::fabs(lam_g_old_e[j])*std::fabs(dpc_dz_o[j]);
-            const double sj_a = std::fabs(dla_dz_o[j])*std::fabs(dPhi_a_old);
-            const double psi_edge = fmax(psi_n[zN_e[i]], psi_n[zN_e[j]]);
-            const double dEV = tau * ( cE*psi_edge*fmax(si_g,sj_g)
-                                     + cE*psi_edge*fmax(si_a,sj_a) );
-            const double dLow = tau * ( fmax(si_g,sj_g) + fmax(si_a,sj_a) );
-            const double dHi  = fmin(dEV, dLow);   // high-order target, clamped <= dLow
-            const double dResid = (FCT_n == 1) ? dLow : dEV;
-            if (dResid > 0.0) {
-              const double Fv = dResid*(u_dof_n.data()[zN_e[j]] - u_dof_n.data()[zN_e[i]]);
-              elementResidual_n[i] -= Fv;
-              elementJacobian_n_n[i][i] += dResid;
-              elementJacobian_n_n[i][j] -= dResid;
-            }
-            if (FCT_n == 1) {
-              const proteus_csr_index_t off_n = comp1_offset(zN_e[i], zN_e[j]);
-              if (off_n >= 0) {
-                const double dz = u_dof_n.data()[zN_e[j]] - u_dof_n.data()[zN_e[i]];
-                dLow_n.data()[off_n]                 += dLow;
-                dEV_n.data()[off_n]                  += dHi;
-                dt_times_fH_minus_fL_n.data()[off_n] += dt * (dLow - dHi) * dz;
-              }
-            }
-          }
+        for (int j = 0; j < nDOF_trial_element; j++) {
+          if (i == j) continue;
+          const double tau = fmax(0.0, -elementTransport_n[i][j]);
+          if (tau == 0.0) continue;
+          const proteus_index_t zj = u_l2g_n.data()[eN_nDOF_trial_element + j];
+          const proteus_csr_index_t off = comp1_offset(zi, zj);
+          if (off < 0)
+            throw std::runtime_error("m_comp_co2: element edge missing from the comp-1 DOF graph");
+          int s = 0;
+          while (s < MAX_EDGE_ROCKS && edge_rock[off * MAX_EDGE_ROCKS + s] != -1
+                 && edge_rock[off * MAX_EDGE_ROCKS + s] != mat_eN) s++;
+          if (s == MAX_EDGE_ROCKS)
+            throw std::runtime_error("m_comp_co2: more rocks on an edge than MAX_EDGE_ROCKS");
+          edge_rock[off * MAX_EDGE_ROCKS + s] = mat_eN;
+          edge_tau[off * MAX_EDGE_ROCKS + s] += tau;
         }
       }
 
-      // -------- Distribute element arrays to global storage. --------
+      // -------- Distribute the element residual (injection only). --------
       for (int i = 0; i < nDOF_test_element; i++) {
-        const proteus_index_t eN_i = eN * nDOF_test_element + i;
-        const proteus_index_t gi   = u_l2g_n.data()[eN_i];   // comp-1 DOF (residual + budget)
+        const proteus_index_t gi = u_l2g_n.data()[eN * nDOF_test_element + i];   // comp-1 DOF
         globalResidual.data()[offset_n + stride_n * gi] += elementResidual_n[i];
         if (have_gas_budget)
           gas_budget_node.data()[5 * numDOFs_n + gi] += elementResidual_n[i];
-        // P1: comp-0 (H2O) two-sided water flux residual (Dirichlet-masked).
-        const proteus_index_t fi_w = r_l2g.data()[eN_nDOF_trial_element + i];
-        globalResidual.data()[offset_u + stride_u * fi_w] += bc_mask.data()[fi_w] * elementResidual_w[i];
-        for (int j = 0; j < nDOF_trial_element; j++) {
-          const proteus_index_t eN_i_j = eN_i * nDOF_trial_element + j;
-          globalJacobian.data()[csrRowIndeces_n_n.data()[eN_i] + csrColumnOffsets_n_n.data()[eN_i_j]]
-              += elementJacobian_n_n[i][j];
-          globalJacobian.data()[csrRowIndeces_n_w.data()[eN_i] + csrColumnOffsets_n_w.data()[eN_i_j]]
-              += elementJacobian_n_w[i][j];
-          globalJacobian.data()[csrRowIndeces_w_w.data()[eN_i] + csrColumnOffsets_w_w.data()[eN_i_j]]
-              += elementJacobian_w_w[i][j];
-          globalJacobian.data()[csrRowIndeces_w_n.data()[eN_i] + csrColumnOffsets_w_n.data()[eN_i_j]]
-              += elementJacobian_w_n[i][j];
-        }
+      }
+    } // element loop
+
+    // ============================================================================
+    // Nodal closure pass: evaluateNodeClosure once per (node, incident rock),
+    // current iterate and old time level.  At a multi-rock node the per-rock
+    // closure's S_r (and, with ve, its slab-averaged k_rn, k_rw, p_c) replace
+    // the flash values.  The old level has no p-derivatives cached.
+    // ============================================================================
+    std::vector<proteus_index_t> node_rock_ptr(numDOFs_n + 1, 0);
+    for (int i = 0; i < numDOFs_n; i++) node_rock_ptr[i + 1] = node_rock_ptr[i] + node_rock_cnt[i];
+    std::vector<NodeClosure> cl(node_rock_ptr[numDOFs_n]), cl_o(node_rock_ptr[numDOFs_n]);
+    for (int i = 0; i < numDOFs_n; i++) {
+      const bool multi_i = per_rock && node_multi[i];
+      const bool ve_i    = multi_i && node_ve[i];
+      for (int k = 0; k < node_rock_cnt[i]; k++) {
+        const int    r         = node_rock_mat[i * MAX_NODE_ROCKS + k];
+        const double phi_r     = thetaR.data()[r] + thetaSR.data()[r];
+        const double S_wr_r    = thetaR.data()[r] / phi_r;
+        const double one_m_Sr  = 1.0 - S_wr_r;
+        const double Se_trap_r = 1.0 - S_gr.data()[r] / one_m_Sr;     // gas-only residual trapping
+        const double cg_r      = krn_end.data()[r] / mu_n;
+        const proteus_index_t o = multi_i ? static_cast<proteus_index_t>(i) * nRock + r : 0;
+        cl[node_rock_ptr[i] + k] = evaluateNodeClosure(
+            alpha.data()[r], n.data()[r], thetaR.data()[r], thetaSR.data()[r], bc_Se_min.data()[r],
+            Se_trap_r, cg_r, u_dof.data()[i], u_dof_n.data()[i],
+            multi_i, multi_i ? rS[o] : 0.0, multi_i ? rS_dp[o] : 0.0, multi_i ? rS_dz[o] : 0.0,
+            ve_i,
+            ve_i ? rKn[o] : 0.0, ve_i ? rKn_dp[o] : 0.0, ve_i ? rKn_dz[o] : 0.0,
+            ve_i ? rKw[o] : 0.0, ve_i ? rKw_dp[o] : 0.0, ve_i ? rKw_dz[o] : 0.0,
+            ve_i ? rPc[o] : 0.0, ve_i ? rPc_dp[o] : 0.0, ve_i ? rPc_dz[o] : 0.0);
+        cl_o[node_rock_ptr[i] + k] = evaluateNodeClosure(
+            alpha.data()[r], n.data()[r], thetaR.data()[r], thetaSR.data()[r], bc_Se_min.data()[r],
+            Se_trap_r, cg_r, u_dof_old.data()[i], u_dof_n_old.data()[i],
+            multi_i, multi_i ? rS_o[o] : 0.0, 0.0, multi_i ? rS_dz_o[o] : 0.0,
+            ve_i,
+            ve_i ? rKn_o[o] : 0.0, 0.0, ve_i ? rKn_dz_o[o] : 0.0,
+            ve_i ? rKw_o[o] : 0.0, 0.0, ve_i ? rKw_dz_o[o] : 0.0,
+            ve_i ? rPc_o[o] : 0.0, 0.0, ve_i ? rPc_dz_o[o] : 0.0);
       }
     }
 
+    // ============================================================================
+    // DOF-graph loop (Richards style): storage and edge flux of BOTH components.
+    // For node i, each neighbour j and each rock r on edge ij (two-sided at a
+    // rock interface: each side uses its own rock's closure):
+    //   F^r_ij = tau^r_ij ( lam_g,up dPhi_g + lam_a,up dPhi_a )
+    //   dPhi_g = d(p + p_c) - rho_g,mass,edge g.dx,   dPhi_a = dp - rho_a,mass,edge g.dx
+    // CO2 mobilities carry the weights (Y, X), H2O mobilities (1-Y, 1-X); both
+    // components share tau, the potentials and the upwind switches, so
+    // F_ji = -F_ij edge by edge.  Exact Jacobian w.r.t. (p_i, z_i, p_j, z_j),
+    // FD-verified in its element-loop form (edge_flux_test, c0etest).
+    // Storage of both components is assembled here too (nodal, one flash).
+    // ============================================================================
+    for (proteus_index_t i = 0; i < numDOFs_n; i++) {
+      const proteus_csr_index_t row_begin = csrRowIndeces_n_DofLoops.data()[i];
+      const proteus_csr_index_t row_end   = csrRowIndeces_n_DofLoops.data()[i + 1];
+      proteus_csr_index_t off_ii = -1;
+      for (proteus_csr_index_t off = row_begin; off < row_end; off++)
+        if (csrColumnOffsets_n_DofLoops.data()[off] == i) { off_ii = off; break; }
+      if (off_ii < 0)
+        throw std::runtime_error("m_comp_co2: diagonal missing from the comp-1 DOF graph");
+      const double mwi = bc_mask.data()[i];   // comp-0 Dirichlet mask (free DOF i = node i)
+      double R_n_i = 0.0, R_w_i = 0.0;
+      // H2O row of a strong-Dirichlet p node (bc_mask = 0): identity; every H2O
+      // storage and flux term below is masked by mwi.  The comp-0 FCT
+      // predictor arrays (dt_times_fH_minus_fL, mDotLow) stay zero.
+      globalJacobian.data()[csrFull_w_w_DofLoops.data()[off_ii]] += (1.0 - mwi);
+      mDotLow.data()[i] = 0.0;
+      for (proteus_csr_index_t off = row_begin; off < row_end; off++)
+        dt_times_fH_minus_fL.data()[csrFull_w_w_DofLoops.data()[off]] = 0.0;
+      // CO2 storage ML_i (m_c - m_c^n)/dt, m_c = (phi N)_i z_i (nodal).
+      {
+        const double z_i     = u_dof_n.data()[i];
+        const double m_c     = rho_n_phi_dof[i] * z_i;
+        const double m_c_old = rho_n_phi_dof_old[i] * u_dof_n_old.data()[i];
+        R_n_i += ML_n[i] * (m_c - m_c_old) / dt;
+        if (have_gas_budget)
+          gas_budget_node.data()[0 * numDOFs_n + i] += ML_n[i] * (m_c - m_c_old) / dt;
+        // (1,1): dm_c/dz = phi N + z phi dN/dz;  (1,0): dm_c/dp = z phi dN/dp.
+        globalJacobian.data()[csrFull_n_n_DofLoops.data()[off_ii]] += ML_n[i] * (rho_n_phi_dof[i] + z_i * dphiN_dz_dof[i]) / dt;
+        globalJacobian.data()[csrFull_n_w_DofLoops.data()[off_ii]] += ML_n[i] * (z_i * dphiN_dp_dof[i]) / dt;
+      }
+      // H2O storage ML_i (m_w - m_w^n)/dt, m_w = phi_i N_i (1-z_i): the same nodal
+      // flash and pore volume as the CO2 storage.  Dirichlet-masked row.
+      {
+        const double phi_i   = (ML_n[i] > 0.0) ? PV_n[i] / ML_n[i] : 0.0;
+        const double z_i     = u_dof_n.data()[i];
+        const double m_w     = phi_i * N_dof[i] * (1.0 - z_i);
+        const double m_w_old = phi_i * N_old_dof[i] * (1.0 - u_dof_n_old.data()[i]);
+        mLow.data()[i] = m_w;
+        mn.data()[i]   = m_w_old;
+        R_w_i += ML_n[i] * (m_w - m_w_old) / dt;
+        // (0,0): dm_w/dp = phi dN/dp (1-z);  (0,1): dm_w/dz = phi (dN/dz (1-z) - N).
+        globalJacobian.data()[csrFull_w_w_DofLoops.data()[off_ii]] += mwi * ML_n[i] * phi_i * dN_dp_dof[i] * (1.0 - z_i) / dt;
+        globalJacobian.data()[csrFull_w_n_DofLoops.data()[off_ii]] += mwi * ML_n[i] * phi_i * (dN_dz_dof[i] * (1.0 - z_i) - N_dof[i]) / dt;
+      }
+      for (proteus_csr_index_t off = row_begin; off < row_end; off++) {
+        const proteus_index_t j = csrColumnOffsets_n_DofLoops.data()[off];
+        if (j == i) continue;
+        double g_dot_dx = 0.0;
+        for (int I = 0; I < nSpace; I++)
+          g_dot_dx += gravity.data()[I] * (mesh_dof.data()[j * 3 + I] - mesh_dof.data()[i * 3 + I]);
+        const double uw_i = u_dof.data()[i],     uw_j = u_dof.data()[j];
+        const double uo_i = u_dof_old.data()[i], uo_j = u_dof_old.data()[j];
+        for (int s = 0; s < MAX_EDGE_ROCKS; s++) {
+          const int r = edge_rock[off * MAX_EDGE_ROCKS + s];
+          if (r < 0) break;
+          const double tau = edge_tau[off * MAX_EDGE_ROCKS + s];
+          int ki = 0, kj = 0;
+          while (ki < node_rock_cnt[i] && node_rock_mat[i * MAX_NODE_ROCKS + ki] != r) ki++;
+          while (kj < node_rock_cnt[j] && node_rock_mat[j * MAX_NODE_ROCKS + kj] != r) kj++;
+          if (ki == node_rock_cnt[i] || kj == node_rock_cnt[j])
+            throw std::runtime_error("m_comp_co2: edge rock missing from a node's rock list");
+          const NodeClosure &Ci = cl[node_rock_ptr[i] + ki],   &Cj = cl[node_rock_ptr[j] + kj];
+          const NodeClosure &Oi = cl_o[node_rock_ptr[i] + ki], &Oj = cl_o[node_rock_ptr[j] + kj];
+          // ===================== GAS branch ================
+          const double rgm_edge     = 0.5 * (Ci.rgm + Cj.rgm);
+          const double rgm_edge_old = 0.5 * (Oi.rgm + Oj.rgm);
+          const double dPhi_g     = (uw_j + Cj.pc) - (uw_i + Ci.pc) - rgm_edge     * g_dot_dx;
+          const double dPhi_g_old = (uo_j + Oj.pc) - (uo_i + Oi.pc) - rgm_edge_old * g_dot_dx;
+          const bool   up_i_g     = (dPhi_g     <= 0.0);
+          const bool   up_i_g_old = (dPhi_g_old <= 0.0);
+          const double lam_g_up     = up_i_g     ? Ci.lam_g : Cj.lam_g;
+          const double lam_g_up_old = up_i_g_old ? Oi.lam_g : Oj.lam_g;
+          const double Fg = Theta         * tau * lam_g_up     * dPhi_g
+                          + (1.0 - Theta) * tau * lam_g_up_old * dPhi_g_old;
+          // ================= AQUEOUS branch =========
+          const double ram_edge     = 0.5 * (Ci.ram + Cj.ram);
+          const double ram_edge_old = 0.5 * (Oi.ram + Oj.ram);
+          const double dPhi_a     = uw_j - uw_i - ram_edge     * g_dot_dx;
+          const double dPhi_a_old = uo_j - uo_i - ram_edge_old * g_dot_dx;
+          const bool   up_i_a     = (dPhi_a     <= 0.0);
+          const bool   up_i_a_old = (dPhi_a_old <= 0.0);
+          const double lam_a_up     = up_i_a     ? Ci.lam_a : Cj.lam_a;
+          const double lam_a_up_old = up_i_a_old ? Oi.lam_a : Oj.lam_a;
+          const double Fa = Theta         * tau * lam_a_up     * dPhi_a
+                          + (1.0 - Theta) * tau * lam_a_up_old * dPhi_a_old;
+          // R_n[i] -= F_g + F_a.
+          R_n_i -= Fg + Fa;
+          if (have_gas_budget)
+            gas_budget_node.data()[1 * numDOFs_n + i] -= Fg + Fa;
+          diag_sumF += Fg + Fa;
+          diag_absF += std::fabs(Fg + Fa);
+          // ===== Theta-part Jacobian wrt (p_i,z_i,p_j,z_j). =====
+          const double ddPhig_dpi = -1.0 - Ci.dpc_dp - 0.5 * Ci.drgm_dp * g_dot_dx;
+          const double ddPhig_dzi =      - Ci.dpc_dz - 0.5 * Ci.drgm_dz * g_dot_dx;
+          const double ddPhig_dpj = +1.0 + Cj.dpc_dp - 0.5 * Cj.drgm_dp * g_dot_dx;
+          const double ddPhig_dzj =      + Cj.dpc_dz - 0.5 * Cj.drgm_dz * g_dot_dx;
+          const double ddPhia_dpi = -1.0 - 0.5 * Ci.dram_dp * g_dot_dx;
+          const double ddPhia_dzi =      - 0.5 * Ci.dram_dz * g_dot_dx;
+          const double ddPhia_dpj = +1.0 - 0.5 * Cj.dram_dp * g_dot_dx;
+          const double ddPhia_dzj =      - 0.5 * Cj.dram_dz * g_dot_dx;
+          const double Tt = Theta * tau;
+          double dF_dpi = 0.0, dF_dzi = 0.0, dF_dpj = 0.0, dF_dzj = 0.0;
+          // gas potential part (all four DOFs)
+          dF_dpi += Tt*lam_g_up*ddPhig_dpi; dF_dzi += Tt*lam_g_up*ddPhig_dzi;
+          dF_dpj += Tt*lam_g_up*ddPhig_dpj; dF_dzj += Tt*lam_g_up*ddPhig_dzj;
+          // gas mobility part (upstream node only)
+          if (up_i_g) { dF_dpi += Tt*Ci.dlam_g_dp*dPhi_g; dF_dzi += Tt*Ci.dlam_g_dz*dPhi_g; }
+          else        { dF_dpj += Tt*Cj.dlam_g_dp*dPhi_g; dF_dzj += Tt*Cj.dlam_g_dz*dPhi_g; }
+          // aqueous potential part (all four DOFs)
+          dF_dpi += Tt*lam_a_up*ddPhia_dpi; dF_dzi += Tt*lam_a_up*ddPhia_dzi;
+          dF_dpj += Tt*lam_a_up*ddPhia_dpj; dF_dzj += Tt*lam_a_up*ddPhia_dzj;
+          // aqueous mobility part (upstream node only)
+          if (up_i_a) { dF_dpi += Tt*Ci.dlam_a_dp*dPhi_a; dF_dzi += Tt*Ci.dlam_a_dz*dPhi_a; }
+          else        { dF_dpj += Tt*Cj.dlam_a_dp*dPhi_a; dF_dzj += Tt*Cj.dlam_a_dz*dPhi_a; }
+          // dR_n[i]/dx = -dF/dx.  (1,1) = z columns, (1,0) = p columns.
+          globalJacobian.data()[csrFull_n_n_DofLoops.data()[off_ii]] += -dF_dzi;
+          globalJacobian.data()[csrFull_n_n_DofLoops.data()[off]]    += -dF_dzj;
+          globalJacobian.data()[csrFull_n_w_DofLoops.data()[off_ii]] += -dF_dpi;
+          globalJacobian.data()[csrFull_n_w_DofLoops.data()[off]]    += -dF_dpj;
+          // ===== H2O flux F_0 = F_g^w + F_a^w: same tau, potentials, upwind. =====
+          {
+            const double lwg_up     = up_i_g     ? Ci.lwg : Cj.lwg;
+            const double lwg_up_old = up_i_g_old ? Oi.lwg : Oj.lwg;
+            const double lwa_up     = up_i_a     ? Ci.lwa : Cj.lwa;
+            const double lwa_up_old = up_i_a_old ? Oi.lwa : Oj.lwa;
+            const double Fwg = Theta         * tau * lwg_up     * dPhi_g
+                             + (1.0 - Theta) * tau * lwg_up_old * dPhi_g_old;
+            const double Fwa = Theta         * tau * lwa_up     * dPhi_a
+                             + (1.0 - Theta) * tau * lwa_up_old * dPhi_a_old;
+            R_w_i -= Fwg + Fwa;
+            double dFw_dpi=0.0, dFw_dzi=0.0, dFw_dpj=0.0, dFw_dzj=0.0;
+            dFw_dpi += Tt*lwg_up*ddPhig_dpi; dFw_dzi += Tt*lwg_up*ddPhig_dzi;
+            dFw_dpj += Tt*lwg_up*ddPhig_dpj; dFw_dzj += Tt*lwg_up*ddPhig_dzj;
+            if (up_i_g) { dFw_dpi += Tt*Ci.dlwg_dp*dPhi_g; dFw_dzi += Tt*Ci.dlwg_dz*dPhi_g; }
+            else        { dFw_dpj += Tt*Cj.dlwg_dp*dPhi_g; dFw_dzj += Tt*Cj.dlwg_dz*dPhi_g; }
+            dFw_dpi += Tt*lwa_up*ddPhia_dpi; dFw_dzi += Tt*lwa_up*ddPhia_dzi;
+            dFw_dpj += Tt*lwa_up*ddPhia_dpj; dFw_dzj += Tt*lwa_up*ddPhia_dzj;
+            if (up_i_a) { dFw_dpi += Tt*Ci.dlwa_dp*dPhi_a; dFw_dzi += Tt*Ci.dlwa_dz*dPhi_a; }
+            else        { dFw_dpj += Tt*Cj.dlwa_dp*dPhi_a; dFw_dzj += Tt*Cj.dlwa_dz*dPhi_a; }
+            // (0,0) = p columns, (0,1) = z columns; Dirichlet-masked rows.
+            globalJacobian.data()[csrFull_w_w_DofLoops.data()[off_ii]] += mwi * (-dFw_dpi);
+            globalJacobian.data()[csrFull_w_w_DofLoops.data()[off]]    += mwi * (-dFw_dpj);
+            globalJacobian.data()[csrFull_w_n_DofLoops.data()[off_ii]] += mwi * (-dFw_dzi);
+            globalJacobian.data()[csrFull_w_n_DofLoops.data()[off]]    += mwi * (-dFw_dzj);
+          }
+          // Lagged, phase-split graph viscosity on z (old-time coefficients, so
+          // constant in Newton and its +d/-d Jacobian is exact; antisymmetric, so
+          // CO2 is conserved).  dLow is the FCT low-order viscosity.
+          const double si_g = std::fabs(Oi.dlam_g_dz)*std::fabs(dPhi_g_old)
+                            + std::fabs(Oi.lam_g)*std::fabs(Oi.dpc_dz);
+          const double si_a = std::fabs(Oi.dlam_a_dz)*std::fabs(dPhi_a_old);
+          const double sj_g = std::fabs(Oj.dlam_g_dz)*std::fabs(dPhi_g_old)
+                            + std::fabs(Oj.lam_g)*std::fabs(Oj.dpc_dz);
+          const double sj_a = std::fabs(Oj.dlam_a_dz)*std::fabs(dPhi_a_old);
+          const double psi_edge = fmax(psi_n[i], psi_n[j]);
+          const double dEV = tau * ( cE*psi_edge*fmax(si_g,sj_g)
+                                   + cE*psi_edge*fmax(si_a,sj_a) );
+          const double dLow = tau * ( fmax(si_g,sj_g) + fmax(si_a,sj_a) );
+          const double dHi  = fmin(dEV, dLow);   // high-order target, clamped <= dLow
+          const double dResid = (FCT_n == 1) ? dLow : dEV;
+          if (dResid > 0.0) {
+            const double Fv = dResid*(u_dof_n.data()[j] - u_dof_n.data()[i]);
+            R_n_i -= Fv;
+            globalJacobian.data()[csrFull_n_n_DofLoops.data()[off_ii]] += dResid;
+            globalJacobian.data()[csrFull_n_n_DofLoops.data()[off]]    -= dResid;
+          }
+          if (FCT_n == 1) {
+            const double dz = u_dof_n.data()[j] - u_dof_n.data()[i];
+            dLow_n.data()[off]                 += dLow;
+            dEV_n.data()[off]                  += dHi;
+            dt_times_fH_minus_fL_n.data()[off] += dt * (dLow - dHi) * dz;
+          }
+        }
+      }
+      globalResidual.data()[offset_n + stride_n * i] += R_n_i;
+      globalResidual.data()[offset_u + stride_u * i] += mwi * R_w_i;
+      if (have_gas_budget)
+        gas_budget_node.data()[5 * numDOFs_n + i] += R_n_i;
+    }
     for (int i_n = 0; i_n < numDOFs_n; i_n++) {
       mLow_n.data()[i_n]    = m_n_DOF[i_n];
       mDotLow_n.data()[i_n] = (m_n_DOF[i_n] - mn_n.data()[i_n]) / dt;
@@ -5731,25 +5206,13 @@ inline void exteriorNumericalFlux2(const double &bc_flux, proteus_csr_index_t ro
                                     mesh_trial_ref.data(), mesh_grad_trial_ref.data(),
                                     jac, jacDet, jacInv, x, y, z);
         const double dV = fabs(jacDet) * dV_ref.data()[k];
-        // P1 (compositional): project phi*N (total molar density * porosity) from
-        // the flash, IDENTICAL to the residual's rho_n_phi_dof, so invert(COMP=1)
-        // recovers z = m_c/(phi*N) consistently.  N = rho_g*S_g + rho_a*S_a.
-        double u_w_p = 0.0, u_n_p = 0.0;
-        ck.valFromDOF(u_dof.data(),
-                      &u_l2g.data()[eN_nDOF_trial_element],
-                      &u_trial_ref.data()[k * nDOF_trial_element], u_w_p);
-        ck.valFromDOF(u_dof_n.data(),
-                      &u_l2g_n.data()[eN_nDOF_trial_element],
-                      &u_trial_ref.data()[k * nDOF_trial_element], u_n_p);
-        const double p_cl_mm = fmax(u_w_p, 1.0e2);
-        ::m_comp_co2::flash::FlashState fs_mm =
-            ::m_comp_co2::flash::flashPZ(p_cl_mm, u_n_p, T_C_member, m_NaCl_member, ::m_comp_co2::flash::EPS_Z, immiscible_member);
-        const double phi_rho_n_qp = phi_eN_mm * (fs_mm.rho_g*fs_mm.S_g
-                                               + fs_mm.rho_a*(1.0 - fs_mm.S_g));
+        // P1 (compositional): pore volume here; phi*N is evaluated at the node
+        // below, IDENTICAL to the residual's nodal rho_n_phi_dof, so
+        // invert(COMP=1) recovers z = m_c/(phi*N) consistently.
         for (int i = 0; i < nDOF_test_element; i++) {
           const double test_i = u_test_ref.data()[k * nDOF_test_element + i];
           const proteus_index_t gi     = u_l2g_n.data()[eN * nDOF_test_element + i];   // comp-1 DOF
-          rho_n_phi_mm[gi] += phi_rho_n_qp * test_i * dV;
+          rho_n_phi_mm[gi] += phi_eN_mm * test_i * dV;   // pore volume PV_i
           ML_n_mm[gi]      += test_i * dV;
           for (int j = 0; j < nDOF_trial_element; j++) {
             const double trial_j = u_trial_ref.data()[k * nDOF_trial_element + j];
@@ -5768,7 +5231,13 @@ inline void exteriorNumericalFlux2(const double &bc_flux, proteus_csr_index_t ro
       }
     }
     for (int i = 0; i < numDOFs_n_mm; ++i) {
-      if (ML_n_mm[i] > 0.0) rho_n_phi_mm[i] /= ML_n_mm[i];
+      if (ML_n_mm[i] > 0.0) {
+        ::m_comp_co2::flash::FlashState fs_mm =
+            ::m_comp_co2::flash::flashPZ(fmax(u_dof.data()[i], 1.0e2), u_dof_n.data()[i],
+                                         T_C_member, m_NaCl_member, ::m_comp_co2::flash::EPS_Z, immiscible_member);
+        rho_n_phi_mm[i] = rho_n_phi_mm[i] / ML_n_mm[i]
+                        * (fs_mm.rho_g*fs_mm.S_g + fs_mm.rho_a*(1.0 - fs_mm.S_g));
+      }
       else rho_n_phi_mm[i] = thetaR.data()[0] + thetaSR.data()[0];
       rho_n_phi_mm[i] = std::max(rho_n_phi_mm[i], 1.0e-16);
     }
