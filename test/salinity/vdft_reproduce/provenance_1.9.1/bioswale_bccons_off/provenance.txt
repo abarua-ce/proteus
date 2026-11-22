@@ -1,0 +1,8 @@
+date: Sat Nov 21 08:36:13 PM CST 2026
+conda env: proteus-1.9.1
+proteus HEAD: 
+proteus: /home/abarua4/miniforge3/envs/proteus-1.9.1/lib/python3.13/site-packages/proteus
+repo HEAD: 0e96c8f7a4f57bd302c2b482bc3f16512a761c90
+np: 2
+BIOSWALE_DENSITY: 1
+BIOSWALE_SEEPAGE: 1

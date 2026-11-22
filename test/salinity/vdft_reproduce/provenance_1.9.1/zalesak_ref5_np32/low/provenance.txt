@@ -1,0 +1,5 @@
+date: Sat Nov 21 07:57:34 PM CST 2026
+conda env: proteus-1.9.1
+proteus: /home/abarua4/miniforge3/envs/proteus-1.9.1/lib/python3.13/site-packages/proteus
+repo HEAD: 2f4579ad5a714ad6c49e691932647dbfab27f3e2
+context: problem=1 nd=2 T=1.0 nDTout=1 refinement=5 STABILIZATION_TYPE=5 cfl=0.5 SSPOrder=2 FCT=False
