@@ -55,12 +55,29 @@ def resolveNorm(spec, F):
 
     'L2'        ||x||_{L^2} = sqrt(x^T M_C x), M_C the consistent mass matrix (F.femL2Norm)
     'L2_lumped' sqrt(x^T M_L x), M_L the lumped mass matrix (F.femL2Norm(x, lumped=True))
+    ('component', ci)
+                the l2 norm of component ci's owned entries, from F.offset, F.stride and
+                F.nFreeDOF_global (any layout, serial or parallel).  For a coupled system
+                whose components differ in scale by orders of magnitude, so that a norm of
+                the whole vector does not see one of them.
 
-    The finite element norms take the full local vector (owned and ghost entries), since
-    M_C x at an owned row needs the ghost values; they are marked with full_vector = True.
+    The finite element and component norms take the full local vector (owned and ghost
+    entries); they are marked with full_vector = True.
     """
     if spec is None or callable(spec):
         return spec
+    if isinstance(spec, tuple) and len(spec) == 2 and spec[0] == 'component':
+        ci = spec[1]
+        selection = []                  # owned entries of component ci, built on first use
+        def component_norm(x):
+            if not selection:
+                comp = F.offset[ci] + F.stride[ci] * numpy.arange(F.nFreeDOF_global[ci])
+                owned = getattr(F, 'owned_local', None)
+                selection.append(comp if owned is None else numpy.intersect1d(owned, comp))
+            return l2Norm(x[selection[0]])
+        component_norm.full_vector = True
+        component_norm.__name__ = 'l2Norm_component%d' % ci
+        return component_norm
     if spec in ('L2', 'L2_lumped'):
         if not hasattr(F, 'femL2Norm'):
             raise ValueError("norm '%s' needs a model with femL2Norm(x, lumped=False); %s has none"
@@ -71,7 +88,8 @@ def resolveNorm(spec, F):
         fem_norm.full_vector = True
         fem_norm.__name__ = 'femL2Norm_lumped' if lumped else 'femL2Norm'
         return fem_norm
-    raise ValueError("unknown norm specification %r (use a callable, 'L2' or 'L2_lumped')" % (spec,))
+    raise ValueError("unknown norm specification %r (use a callable, 'L2', 'L2_lumped' or "
+                     "('component', ci))" % (spec,))
 
 
 class NonlinearSolver(object):

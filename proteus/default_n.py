@@ -141,8 +141,9 @@ nonlinearSolverNorm = l2Norm
 
 nonlinearSolverUNorm = None
 """Norm for the Newton increment and iterate in the 'u', 'du' and 'r_and_du' tests: a callable
-(as nonlinearSolverNorm), 'L2' (finite element L2 norm, sqrt(x^T M x), consistent mass) or
-'L2_lumped'. None uses nonlinearSolverNorm. The 'L2' options need model support (femL2Norm)."""
+(as nonlinearSolverNorm), 'L2' (finite element L2 norm, sqrt(x^T M x), consistent mass),
+'L2_lumped', or ('component', ci) (l2 norm of component ci's owned entries only). None uses
+nonlinearSolverNorm. The 'L2' options need model support (femL2Norm)."""
 
 nl_rtol_du = 1.0e-4
 """Relative tolerance of the 'du' and 'r_and_du' tests: ||du|| < nl_rtol_du*||u|| + nl_atol_du"""

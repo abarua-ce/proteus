@@ -6,9 +6,11 @@
 //   flashPZ(p_Pa, z, T_C, m_NaCl, eps) -> FlashState
 //
 // All first AND second derivatives are exact, computed by 2nd-order forward-mode
-// AD (Jet2) -- NO finite differencing.  The composition clamps are hyperbolically
-// smoothed so S_g is C1 across phase appearance/disappearance and the capillary
-// value-block Jacobian (which needs d2S_g) is fully consistent.
+// AD (Jet2) -- NO finite differencing.  The composition clamps are smoothed only
+// inside a band of half-width eps around the phase boundary (smooth_pos), so S_g
+// is C2 across phase appearance/disappearance, the capillary value-block
+// Jacobian (which needs d2S_g) is consistent, and outside the band the flash is
+// EXACT: X = z, S_g = 0 in undersaturated brine (z <= X_eq - eps).
 #include "co2_brine_eos.h"
 #include "jet2.h"
 #include <cmath>
@@ -18,18 +20,35 @@ namespace m_comp_co2 {
 namespace flash {
 
 constexpr double PA_PER_BAR = 1.0e5;
-// composition-clamp smoothing band [mole fraction].  See co2_brine_flash.py for
-// the full rationale: smooth_min undershoots X below z, and the lever rule
-// amplifies that by rho_a/rho_g (~1400x) into S_g.  At SI scale (Xeq~6e-4) the old
-// 5e-4 leaked S_g~0.10 at z=1e-5; 1e-5 keeps spurious S_g ~5e-5 while staying C1.
-constexpr double EPS_Z      = 1.0e-5;   // composition-clamp smoothing band
-// z is evaluated inside [Z_MIN, 1 - Z_MIN] (CO2-free brine starts at z = 0 and
-// Newton iterates can leave [0, 1]).  Outside it the flash returns the bound's
-// state with ZERO z-derivatives: the result does not change with z there, so a
-// nonzero dS_g/dz, dX/dz, ... would put a derivative in the Jacobian that the
-// residual does not have (FD probe of the 1D prototype: 515 vs 0 at CO2-free
-// nodes, test/m_comp_co2/verification/rock_interface_1d).  Callers pass the raw z.
-constexpr double Z_MIN      = 1.0e-8;
+// Half-width of the composition-clamp smoothing band [mole fraction].  The clamps
+// X = min(z, X_eq) and Y = max(z, Y_eq) are exact for |z - X_eq| >= eps (resp.
+// |z - Y_eq| >= eps).  Inside the band X <= min(z, X_eq), so S_g >= 0; the lever
+// rule amplifies z - X by rho_a/rho_g (~1300 at 1 bar, 20 C), so S_g at z = X_eq
+// is ~1300 * 3 eps/16 ~ 2.5e-3 for eps = 1e-5 (the exact value is 0).  The old
+// hyperbolic smoothing (same eps) was never exact: X = z - eps^2/(4(X_eq - z))
+// in brine, a phantom S_g ~5e-5 at z = 0 and X < 0 for z < 3.6e-8.
+constexpr double EPS_Z      = 1.0e-5;
+// z is evaluated inside [Z_MIN, 1 - Z_MIN] = [0, 1] (Newton iterates can leave
+// it).  Outside it the flash returns the bound's state with ZERO z-derivatives:
+// the result does not change with z there, so a nonzero dS_g/dz, dX/dz, ...
+// would put a derivative in the Jacobian that the residual does not have (FD
+// probe of the 1D prototype, test/m_comp_co2/verification/rock_interface_1d).
+// At z <= 0 the flash gives X = 0 and S_g = 0, so no CO2 mobility is left.
+// Callers pass the raw z.
+constexpr double Z_MIN      = 0.0;
+
+// C2 smoothing of max(0, d), exact outside the band |d| < delta:
+//   0 for d <= -delta,  d for d >= delta,  2 delta (t^3 - t^4/2) in between,
+//   t = (d + delta) / (2 delta).
+// Its derivative is the smoothstep 3t^2 - 2t^3, so value, slope and curvature
+// match at both band edges.  It is convex with h >= max(0, d).
+inline Jet2 smooth_pos(const Jet2& d, double delta) {
+    if (d.v <= -delta) return Jet2::cst(0.0);
+    if (d.v >=  delta) return d;
+    const Jet2 t  = (d + delta) * (0.5 / delta);
+    const Jet2 t3 = t * t * t;
+    return (2.0 * delta) * (t3 - 0.5 * (t3 * t));
+}
 
 // Immiscible / incompressible limit (verification only) -- must match
 // co2_brine_flash.py.  When enabled (flashPZ immiscible=true, set from the
@@ -126,10 +145,9 @@ inline FlashState flashPZ(double p_Pa, double z, double T_C,
         Jet2 Yeq = 1.0 - yH2O;
         rho_g = 1.0e6*recip(V_jet);
 
-        Jet2 sx = jsqrt((z_jet - Xeq)*(z_jet - Xeq) + eps*eps);
-        X = 0.5*(z_jet + Xeq - sx);
-        Jet2 sy = jsqrt((z_jet - Yeq)*(z_jet - Yeq) + eps*eps);
-        Y = 0.5*(z_jet + Yeq + sy);
+        // X = min(z, Xeq) = z - max(0, z - Xeq),  Y = max(z, Yeq) = z + max(0, Yeq - z)
+        X = z_jet - smooth_pos(z_jet - Xeq, eps);
+        Y = z_jet + smooth_pos(Yeq - z_jet, eps);
 
         double rho_w = pure_water_density_gcc(T_C);
         double Vphi = 37.51 - 9.585e-2*T_C + 8.740e-4*T_C*T_C - 5.044e-7*T_C*T_C*T_C;
@@ -151,7 +169,8 @@ inline FlashState flashPZ(double p_Pa, double z, double T_C,
     s.drho_a_dp = rho_a.dp; s.drho_a_dz = rho_a.dz;
     s.drho_g_dp = rho_g.dp; s.drho_g_dz = rho_g.dz;
     s.d2S_g_dp2 = S_g.dpp; s.d2S_g_dpdz = S_g.dpz; s.d2S_g_dz2 = S_g.dzz;
-    s.phase = (f_g.v < 1.0e-6) ? 0 : (f_g.v > 1.0 - 1.0e-6 ? 2 : 1);
+    // phase 0 = exactly single-phase brine (f_g = 0, so X = z); 2 = all gas.
+    s.phase = (f_g.v <= 0.0) ? 0 : (f_g.v >= 1.0 ? 2 : 1);
     return s;
 }
 

@@ -202,12 +202,9 @@ public:
   //   CO2: lam_g = cg*rho_g*Y*k_rn,      lam_a = rho_a*X*k_rw
   //   H2O: lwg   = cg*rho_g*(1-Y)*k_rn,  lwa   = rho_a*(1-X)*k_rw
   //   cg = krn_end/mu_n;  rgm, ram = gas / aqueous mass densities (gravity).
-  // Positivity as z -> 0 (CO2 mobilities only; H2O is untouched).  The
-  // eps-smoothed flash gives X = z - eps^2/(4 Xeq) ~ z - 3.6e-8 in brine, so
-  // X < 0 below z ~ 3.6e-8 (and is frozen below Z_MIN), and it leaves a phantom
-  // S_g ~ 5e-5 at z = 0.  lam_a uses max(X,0) and lam_g is scaled by
-  // s = min(1, max(z,0)/Z_POS), so no CO2 leaves a node as z -> 0.
-  // Z_POS = 1e-6 is below the FF background z = 1e-5.
+  // Positivity as z -> 0 needs no gate: the flash is exact in undersaturated
+  // brine (X = z, S_g = 0, so k_rn = 0) and returns X = 0 for z <= 0, so
+  // lam_g = lam_a = 0 and no CO2 leaves a node with z <= 0.
   struct NodeClosure {
     double S_g, dS_g_dp, dS_g_dz;
     double pc, dpc_dp, dpc_dz;
@@ -284,15 +281,6 @@ public:
     c.lwa     = f.rho_a*xw*kw;
     c.dlwa_dp = f.drho_a_dp*xw*kw + f.rho_a*dxw_dp*kw + f.rho_a*xw*kw_p;
     c.dlwa_dz = f.drho_a_dz*xw*kw + f.rho_a*dxw_dz*kw + f.rho_a*xw*kw_z;
-    // Positivity as z -> 0 (CO2 only).
-    const double Z_POS = 1.0e-6;
-    if (f.X <= 0.0) { c.lam_a = 0.0; c.dlam_a_dp = 0.0; c.dlam_a_dz = 0.0; }
-    if (z < Z_POS) {
-      const double s = fmax(z, 0.0) / Z_POS, ds_dz = (z > 0.0) ? 1.0 / Z_POS : 0.0;
-      c.dlam_g_dz = s * c.dlam_g_dz + ds_dz * c.lam_g;
-      c.dlam_g_dp = s * c.dlam_g_dp;
-      c.lam_g     = s * c.lam_g;
-    }
     return c;
   }
 
@@ -2317,7 +2305,7 @@ inline void exteriorNumericalFlux2(const double &bc_flux, proteus_csr_index_t ro
           ::m_comp_co2::flash::flashPZ(fmax(u_dof.data()[i], 1.0e2), u_dof_n.data()[i], T_C_member,
                                        m_NaCl_member, ::m_comp_co2::flash::EPS_Z, immiscible_member);
       aq[i] = (f.phase == 0 && bc_mask.data()[i] > 0.0) ? 1 : 0;
-      b[i]  = aq[i] ? u_dof_n.data()[i] : fmax(f.X, 0.0);
+      b[i]  = aq[i] ? u_dof_n.data()[i] : f.X;
     }
     auto bounds = [&](int i, double &bmin, double &bmax) {
       bmin = b[i];  bmax = b[i];
@@ -3185,9 +3173,9 @@ inline void exteriorNumericalFlux2(const double &bc_flux, proteus_csr_index_t ro
     //   m_w = (PV_i/ML_i) N_i (1-z_i),   m_c = (PV_i/ML_i) N_i z_i.
     std::vector<double> N_dof(numDOFs_n, 0.0), dN_dp_dof(numDOFs_n, 0.0),
                         dN_dz_dof(numDOFs_n, 0.0), N_old_dof(numDOFs_n, 0.0);
-    // FCT (FCT_COMPOSITION.md): nodal dissolved composition X = max(X_flash, 0) and
-    // whether the node takes part in the composition antidiffusion (single-phase
-    // brine, flash phase 0, and a free H2O row).
+    // FCT (FCT_COMPOSITION.md): nodal dissolved composition X (>= 0) and whether
+    // the node takes part in the composition antidiffusion (single-phase brine,
+    // flash phase 0, i.e. X = z exactly, and a free H2O row).
     std::vector<double> fct_X(numDOFs_n, 0.0), fct_dX_dp(numDOFs_n, 0.0), fct_dX_dz(numDOFs_n, 0.0);
     std::vector<char>   fct_aq(numDOFs_n, 0);
     for (proteus_index_t eN = 0; eN < nElements_global; eN++) {
@@ -3229,8 +3217,9 @@ inline void exteriorNumericalFlux2(const double &bc_flux, proteus_csr_index_t ro
                      + fs_i.drho_a_dz*Sa_i     - fs_i.rho_a*fs_i.dS_g_dz;
         dN_dp_dof[i] = fs_i.drho_g_dp*fs_i.S_g + fs_i.rho_g*fs_i.dS_g_dp
                      + fs_i.drho_a_dp*Sa_i     - fs_i.rho_a*fs_i.dS_g_dp;
-        fct_X[i]  = fmax(fs_i.X, 0.0);
-        if (fs_i.X > 0.0) { fct_dX_dp[i] = fs_i.dX_dp;  fct_dX_dz[i] = fs_i.dX_dz; }
+        fct_X[i]     = fs_i.X;
+        fct_dX_dp[i] = fs_i.dX_dp;
+        fct_dX_dz[i] = fs_i.dX_dz;
         fct_aq[i] = (fs_i.phase == 0 && bc_mask.data()[i] > 0.0) ? 1 : 0;
         rho_n_phi_dof[i]     = phi_i * N_dof[i];
         rho_n_phi_dof_old[i] = phi_i * N_old_dof[i];
@@ -4658,25 +4647,18 @@ inline void exteriorNumericalFlux2(const double &bc_flux, proteus_csr_index_t ro
           const double z_in = (zbc_den[i] > 0.0) ? zbc_num[i] / zbc_den[i] : 0.0;
           const ::m_comp_co2::flash::FlashState f_in =
               ::m_comp_co2::flash::flashPZ(fmax(p_bc, 1.0e2), z_in, T_C_member, m_NaCl_member, ::m_comp_co2::flash::EPS_Z, immiscible_member);
-          const double X_in = fmax(f_in.X, 0.0);
+          const double X_in = f_in.X;
           // potentials and upwinding (one switch per phase for both components)
           const double dPhi_a = p_bc - p_i;
           const double dPhi_g = p_bc - (p_i + Ci.pc);
           const bool   out_a  = (dPhi_a < 0.0), out_g = (dPhi_g < 0.0);
           const double lam_a_up = out_a ? Ci.lam_a : f_in.rho_a * X_in;
           const double lwa_up   = out_a ? Ci.lwa   : f_in.rho_a * (1.0 - X_in);
-          // Free-gas gate on the gas branch.  The eps-smoothed flash leaves a
-          // phantom S_g ~ 5e-5 in single-phase brine, and p_c(S_e ~ 1) is
-          // p_d (BC) or ~600 Pa (VGM soft floor) against p_c = 0 outside, so
-          // without the gate phantom gas would leave through every open face
-          // (also an inflow face).  gate = smoothstep of this rock's S_g over
-          // [SG_GATE0, SG_GATE1]: 0 for phantom gas, 1 for real gas.
-          const double SG_GATE0 = 1.0e-4, SG_GATE1 = 1.0e-3;
-          const double t_g  = fmin(1.0, fmax(0.0, (Ci.S_g - SG_GATE0) / (SG_GATE1 - SG_GATE0)));
-          const double gate = t_g * t_g * (3.0 - 2.0 * t_g);
-          const double dgate_dS = (t_g > 0.0 && t_g < 1.0) ? 6.0 * t_g * (1.0 - t_g) / (SG_GATE1 - SG_GATE0) : 0.0;
-          const double lam_g_up = out_g ? gate * Ci.lam_g : 0.0;
-          const double lwg_up   = out_g ? gate * Ci.lwg   : 0.0;
+          // Gas only leaves (never enters).  No free-gas gate is needed: the flash
+          // gives S_g = 0 (k_rn = 0) in undersaturated brine, so the p_c(S_e = 1)
+          // jump against p_c = 0 outside moves no gas.
+          const double lam_g_up = out_g ? Ci.lam_g : 0.0;
+          const double lwg_up   = out_g ? Ci.lwg   : 0.0;
           const double B_c = T_b * (lam_g_up * dPhi_g + lam_a_up * dPhi_a);
           const double B_w = T_b * (lwg_up   * dPhi_g + lwa_up   * dPhi_a);
           // d/dp_i, d/dz_i (p_BC, z_BC, inflow state are data)
@@ -4687,12 +4669,8 @@ inline void exteriorNumericalFlux2(const double &bc_flux, proteus_csr_index_t ro
           double dBw_dp = T_b * (lwg_up * ddPhig_dp + lwa_up * ddPhia_dp);
           double dBw_dz = T_b * (lwg_up * ddPhig_dz);
           if (out_g) {
-            // d(gate lam)/dx = gate dlam/dx + lam dgate/dS dS/dx
-            const double dg_dp = dgate_dS * Ci.dS_g_dp, dg_dz = dgate_dS * Ci.dS_g_dz;
-            dBc_dp += T_b * (gate * Ci.dlam_g_dp + Ci.lam_g * dg_dp) * dPhi_g;
-            dBc_dz += T_b * (gate * Ci.dlam_g_dz + Ci.lam_g * dg_dz) * dPhi_g;
-            dBw_dp += T_b * (gate * Ci.dlwg_dp   + Ci.lwg   * dg_dp) * dPhi_g;
-            dBw_dz += T_b * (gate * Ci.dlwg_dz   + Ci.lwg   * dg_dz) * dPhi_g;
+            dBc_dp += T_b * Ci.dlam_g_dp * dPhi_g;  dBc_dz += T_b * Ci.dlam_g_dz * dPhi_g;
+            dBw_dp += T_b * Ci.dlwg_dp   * dPhi_g;  dBw_dz += T_b * Ci.dlwg_dz   * dPhi_g;
           }
           if (out_a) {
             dBc_dp += T_b * Ci.dlam_a_dp * dPhi_a;  dBc_dz += T_b * Ci.dlam_a_dz * dPhi_a;

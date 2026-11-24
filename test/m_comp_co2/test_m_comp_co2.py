@@ -14,7 +14,15 @@ segregation       2       closed   CO2 and H2O conserved, the free gas rises
 open_top          0       open     p matches the hydrostatic profile
 open_top_stab2    2       open     the same through the EV path, CO2
                                    conserved
-seal_holds        2       closed   per-rock closure on: the ESF holds the gas
+open_top_flux     2       open     two-point open-boundary flux: at rest, z
+                                   stays z0, both components balance with the
+                                   boundary flux, the flux dies out
+throughflow       2       open+    brine pushed up through the column: z ->
+                          bottom   z_in, both components balance, outflow
+                                   carries CO2 at the brine's composition
+gas_vent          2       open     free gas vents through the top: both
+                                   components balance, z >= 0, the gas leaves
+seal_holds      2       closed   per-rock closure on: the ESF holds the gas
                                    pool; interface S_g within the per-rock S_r
 seal_leaks_...    2       closed   closure off: the same gas crosses the ESF
 one_rock_...      2       closed   no rock interfaces: closure on == off
@@ -125,9 +133,14 @@ def _run(context, output_dir, monkeypatch):
     """Run one case to its end time; return its archive and per-step totals.
 
     totals has one row per step on the STAB=2 path (empty on STAB=0):
-    (t, CO2, H2O, CO2 at the step's old time level), from the kernel's conserved
-    nodal masses: CO2 = sum_i ML_i mLow_n_i, mLow_n_i = (lumped phi N)_i z_i;
-    H2O = sum_i ML_i mLow_i.
+    (t, CO2, H2O, CO2 at the step's old time level, dt, CO2 boundary inflow,
+    CO2 boundary outflow, H2O boundary inflow, H2O boundary outflow, H2O at the
+    old level), from the kernel's conserved nodal masses: CO2 = sum_i ML_i
+    mLow_n_i, mLow_n_i = (lumped phi N)_i z_i; H2O = sum_i ML_i mLow_i.  The
+    boundary fluxes come from model.boundary_flux_node (two-point open-boundary
+    flux per node, positive into the domain): inflow = sum of the positive node
+    values, outflow = sum of the negative ones; 0 where the kernel does not
+    provide the array.
     """
     totals = []
 
@@ -137,10 +150,19 @@ def _run(context, output_dir, monkeypatch):
         # mLow_n is allocated by the first residual evaluation, so the spin-up
         # call (before any solve) is skipped and step 1 is kept.
         if self.STABILIZATION_TYPE == 2 and getattr(model, "mLow_n", None) is not None:
+            n = model.mLow_n.shape[0]
+            bf = getattr(model, "boundary_flux_node", None)
+            if bf is None:
+                bf = np.zeros(2 * n)
+            b_c, b_w = bf[:n], bf[n:2 * n]
             totals.append((t,
                            float(np.dot(model.ML, model.mLow_n)),
                            float(np.dot(model.ML, model.mLow)),
-                           float(np.dot(model.ML, model.mn_n))))
+                           float(np.dot(model.ML, model.mn_n)),
+                           float(model.timeIntegration.dt),
+                           float(b_c[b_c > 0].sum()), float(b_c[b_c < 0].sum()),
+                           float(b_w[b_w > 0].sum()), float(b_w[b_w < 0].sum()),
+                           float(np.dot(model.ML, model.mn))))
         return result
 
     monkeypatch.setattr(m_comp_co2.Coefficients, "postStep", recording_post_step)
@@ -301,44 +323,54 @@ class TestRestAndConservation:
         }
 
 
+def _seal_holds_metrics(archive, totals):
+    """rock_column with the per-rock closure: the ESF holds the pool."""
+    y, frames, f = _fields(archive, ("p", "Sg0", "Sg_rock_min0", "Sg_rock_max0"))
+    last = frames[-1]
+    esf = (y > Y_SEAL0 + 1.0e-9) & (y < Y_SEAL1 - 1.0e-9)
+    pool = (y > Y_SEAL0 - 0.02) & (y < Y_SEAL0 - 1.0e-9)
+    iface = np.isclose(y, Y_SEAL0) | np.isclose(y, Y_SEAL1)
+    lower = np.isclose(y, Y_SEAL0)
+    # At an interface node the flash S_g is the pore-volume average of the
+    # per-rock S_r, so it lies within [min_r S_r, max_r S_r].
+    violation = 0.0
+    for i in frames:
+        Sg = f["Sg0"][i][iface]
+        violation = max(violation,
+                        np.max(f["Sg_rock_min0"][i][iface] - Sg),
+                        np.max(Sg - f["Sg_rock_max0"][i][iface]))
+    metrics = {
+        "pool_Sg": f["Sg0"][last][pool].max(),
+        "esf_Sg": f["Sg0"][last][esf].max(),
+        "bracket_violation": max(violation, 0.0),
+        "interface_jump": np.min(f["Sg_rock_max0"][last][lower]
+                                 - f["Sg_rock_min0"][last][lower]),
+    }
+    metrics.update(_drifts(totals))
+    return metrics
+
+
+def _seal_leaks_metrics(archive, totals):
+    """rock_column without the closure: gas crosses the ESF."""
+    y, frames, f = _fields(archive, ("p", "Sg0"))
+    metrics = {"above_Sg": f["Sg0"][frames[-1]][y > Y_SEAL1 + 1.0e-9].max()}
+    metrics.update(_drifts(totals))
+    return metrics
+
+
 class TestPerRockClosure:
 
     def test_seal_holds(self, tmp_path, monkeypatch):
         archive, totals = _run(
             "case='rock_column' per_rock_closure=True one_rock=False T=600.0",
             tmp_path, monkeypatch)
-        y, frames, f = _fields(archive, ("p", "Sg0", "Sg_rock_min0", "Sg_rock_max0"))
-        last = frames[-1]
-        esf = (y > Y_SEAL0 + 1.0e-9) & (y < Y_SEAL1 - 1.0e-9)
-        pool = (y > Y_SEAL0 - 0.02) & (y < Y_SEAL0 - 1.0e-9)
-        iface = np.isclose(y, Y_SEAL0) | np.isclose(y, Y_SEAL1)
-        lower = np.isclose(y, Y_SEAL0)
-        # At an interface node the flash S_g is the pore-volume average of the
-        # per-rock S_r, so it lies within [min_r S_r, max_r S_r].
-        violation = 0.0
-        for i in frames:
-            Sg = f["Sg0"][i][iface]
-            violation = max(violation,
-                            np.max(f["Sg_rock_min0"][i][iface] - Sg),
-                            np.max(Sg - f["Sg_rock_max0"][i][iface]))
-        metrics = {
-            "pool_Sg": f["Sg0"][last][pool].max(),
-            "esf_Sg": f["Sg0"][last][esf].max(),
-            "bracket_violation": max(violation, 0.0),
-            "interface_jump": np.min(f["Sg_rock_max0"][last][lower]
-                                     - f["Sg_rock_min0"][last][lower]),
-        }
-        metrics.update(_drifts(totals))
-        _check("rock_column", metrics)
+        _check("rock_column", _seal_holds_metrics(archive, totals))
 
     def test_seal_leaks_without_closure(self, tmp_path, monkeypatch):
         archive, totals = _run(
             "case='rock_column' per_rock_closure=False one_rock=False T=600.0",
             tmp_path, monkeypatch)
-        y, frames, f = _fields(archive, ("p", "Sg0"))
-        metrics = {"above_Sg": f["Sg0"][frames[-1]][y > Y_SEAL1 + 1.0e-9].max()}
-        metrics.update(_drifts(totals))
-        _check("rock_column_no_closure", metrics)
+        _check("rock_column_no_closure", _seal_leaks_metrics(archive, totals))
 
     def test_one_rock_unchanged(self, tmp_path, monkeypatch):
         runs = {}
@@ -356,3 +388,245 @@ class TestPerRockClosure:
             "p_diff": max(np.abs(on["p"][i] - off["p"][i]).max() for i in frames),
             "z_diff": max(np.abs(on["z"][i] - off["z"][i]).max() for i in frames),
         })
+
+
+def _balances(totals):
+    """Per-step imbalance of each component against its boundary fluxes.
+
+    For a converged step, storage change = dt * (boundary inflow + outflow),
+    because the interior fluxes cancel edge by edge.  Returned relative to the
+    component's total so the tolerance reads as a fraction of the inventory.
+    """
+    assert len(totals) > 0, "no STAB=2 totals were recorded"
+    t, co2, h2o, co2_old, dt, bc_in, bc_out, bw_in, bw_out, h2o_old = totals.T
+    co2_err = np.abs((co2 - co2_old) - dt * (bc_in + bc_out)) / np.abs(co2).max()
+    # H2O has no old-level total before step 1's storage is written, so step 1
+    # is excluded (as in _drifts).
+    h2o_err = np.abs((h2o - h2o_old) - dt * (bw_in + bw_out))[1:] / np.abs(h2o).max()
+    return {"co2_balance": co2_err.max(), "h2o_balance": h2o_err.max()}
+
+
+class TestOpenBoundary:
+    """Two-point open-boundary flux (numericalFluxType = m_comp_co2.NumericalFlux)
+    on p-Dirichlet faces, open CO2 faces given by getDBC_z / 'outFlow';
+    design in proteus/m_comp_co2/OPEN_TOP_BOUNDARY.md."""
+
+    def test_open_top_flux(self, tmp_path, monkeypatch):
+        archive, totals = _run("case='open_top_flux'", tmp_path, monkeypatch)
+        y, frames, f = _fields(archive)
+        p_h = _hydrostatic(y)
+        h2o = totals[:, 2]
+        bw_last = abs(totals[-1, 7] + totals[-1, 8])
+        metrics = {
+            "p_dev": max(np.abs(f["p"][i] - p_h).max() for i in frames),
+            "z_dev": max(np.abs(f["z"][i] - Z0).max() for i in frames),
+            # the column settles: the last step's H2O boundary flux over the
+            # whole run is a negligible fraction of the H2O inventory
+            "rest_flux": bw_last * totals[-1, 0] / np.abs(h2o).max(),
+        }
+        metrics.update(_balances(totals))
+        _check("open_top_flux", metrics)
+
+    def test_throughflow(self, tmp_path, monkeypatch):
+        archive, totals = _run("case='throughflow'", tmp_path, monkeypatch)
+        y, frames, f = _fields(archive)
+        z_in = 2.0e-5                                   # = m_comp_co2_p.Z_IN
+        bc_in, bc_out, bw_in, bw_out = totals[-1, 5:9]
+        metrics = {
+            # ~6.7 pore volumes flushed: the column holds the inflowing brine
+            "z_end_dev": np.abs(f["z"][frames[-1]] - z_in).max() / z_in,
+            # steady state: CO2 in = CO2 out ...
+            "co2_steady": abs(bc_in + bc_out) / bc_in,
+            # ... and the outflow carries CO2 at the composition of the inflowing
+            # brine (brine carries its dissolved fraction X, which the flash
+            # gives as X = z exactly in undersaturated brine).
+            "outflow_x": abs((bc_out / (bc_out + bw_out)) / (bc_in / (bc_in + bw_in)) - 1.0),
+        }
+        metrics.update(_balances(totals))
+        _check("throughflow", metrics)
+
+    def test_gas_vent(self, tmp_path, monkeypatch):
+        archive, totals = _run("case='gas_vent'", tmp_path, monkeypatch)
+        y, frames, f = _fields(archive, ("p", "z", "Sg0"))
+        sg0 = f["Sg0"][frames[0]].sum()
+        metrics = {
+            "z_min": min(0.0, min(f["z"][i].min() for i in frames)),
+            # free gas left at the end, as a fraction of the initial free gas
+            "gas_left": f["Sg0"][frames[-1]].sum() / sg0,
+            # CO2 left the column through the top
+            "co2_vented": (totals[-1, 1] - totals[0, 3]) / totals[0, 3],
+        }
+        metrics.update(_balances(totals))
+        _check("gas_vent", metrics)
+
+
+# FCT test constants (m_comp_co2_p.py / m_comp_co2_n.py: front, slug).
+Z_IN = 2.0e-5               # front: z of the inflowing brine
+Z_SLUG = 2.0e-4             # slug: z inside the square
+V_PORE = 1.0e-5 / 0.30      # pore velocity of front (y) and slug (x and y) [m/s]
+T_FRONT, T_SLUG = 1.5e4, 4.5e3
+SLUG_BOX = (0.05, 0.15)
+
+
+def _subdir(tmp_path, name):
+    """A fresh directory for one of a test's runs (_run changes into it)."""
+    d = tmp_path / name
+    d.mkdir()
+    return d
+
+
+def _mesh(archive):
+    """Node coordinates (x, y) and the triangles of the archive."""
+    with h5py.File(archive, "r") as f:
+        return f["nodesSpatial_Domain0"][:, :2], f["elementsSpatial_Domain0"][:]
+
+
+def _node_area(x, elems):
+    """Lumped area of each node (a third of each incident triangle)."""
+    X = x[elems]
+    a = 0.5 * np.abs((X[:, 1, 0] - X[:, 0, 0]) * (X[:, 2, 1] - X[:, 0, 1])
+                     - (X[:, 2, 0] - X[:, 0, 0]) * (X[:, 1, 1] - X[:, 0, 1]))
+    w = np.zeros(x.shape[0])
+    for k in range(3):
+        np.add.at(w, elems[:, k], a / 3.0)
+    return w
+
+
+def _fct_metrics(archive, totals, case):
+    """Sharpness, bounds and balances of a front or slug run at its end time.
+
+    l1: lumped-area L1 error of z against the exact solution (the step at
+    y = V t, the square moved by V t in x and in y), per jump and per the
+    column area (front) or the square's area (slug).  peak: max (z - z0) per
+    jump at the end.  bound_excess: max over frames of how far z leaves
+    [z0, z_in / z_slug], per jump.
+    """
+    x, elems = _mesh(archive)
+    _, frames, f = _fields(archive)
+    z = f["z"][frames[-1]]
+    w = _node_area(x, elems)
+    if case == "front":
+        ze = np.where(x[:, 1] < V_PORE * T_FRONT, Z_IN, Z0)
+        hi, norm = Z_IN, 0.1 * LY
+    else:
+        a, b = (c + V_PORE * T_SLUG for c in SLUG_BOX)
+        inside = (x[:, 0] >= a) & (x[:, 0] <= b) & (x[:, 1] >= a) & (x[:, 1] <= b)
+        ze = np.where(inside, Z_SLUG, Z0)
+        hi, norm = Z_SLUG, (SLUG_BOX[1] - SLUG_BOX[0]) ** 2
+    jump = hi - Z0
+    metrics = {
+        "l1": (w * np.abs(z - ze)).sum() / (jump * norm),
+        "peak": (z.max() - Z0) / jump,
+        "bound_excess": max(max(f["z"][i].max() - hi, Z0 - f["z"][i].min(), 0.0)
+                            for i in frames) / jump,
+    }
+    metrics.update(_balances(totals))
+    return metrics
+
+
+class TestFCT:
+    """Composition FCT (FCT=True, cE = 0; proteus/m_comp_co2/FCT_COMPOSITION.md):
+    antidiffusion of the dissolved CO2 between single-phase brine nodes, limited
+    on the composition, through the proteus FCT hook in Newton.solve."""
+
+    def test_fct_compatible(self, tmp_path, monkeypatch):
+        # uniform z: the antidiffusive flux vanishes, FCT on = FCT off (round-off:
+        # the flash's X offset depends weakly on p)
+        off, _ = _run("case='hydrostatic' cE=0.0", _subdir(tmp_path, "off"), monkeypatch)
+        on, totals = _run("case='hydrostatic' fct=True", _subdir(tmp_path, "on"), monkeypatch)
+        _, frames, f0 = _fields(off)
+        _, _, f1 = _fields(on)
+        metrics = {"z_vs_off": max(np.abs(f1["z"][i] - f0["z"][i]).max() for i in frames)}
+        metrics.update(_balances(totals))
+        _check("fct_compatible", metrics)
+
+    def test_fct_two_phase(self, tmp_path, monkeypatch):
+        # free gas everywhere near the band: no correction on edges touching a
+        # two-phase node, so FCT on = FCT off
+        off, _ = _run("case='segregation' cE=0.0", _subdir(tmp_path, "off"), monkeypatch)
+        on, totals = _run("case='segregation' fct=True", _subdir(tmp_path, "on"), monkeypatch)
+        _, frames, f0 = _fields(off)
+        _, _, f1 = _fields(on)
+        metrics = {"z_vs_off": max(np.abs(f1["z"][i] - f0["z"][i]).max() for i in frames)}
+        metrics.update(_balances(totals))
+        _check("fct_two_phase", metrics)
+
+    def _sharpness(self, case, context_fct, context_up, tmp_path, monkeypatch):
+        up, totals_up = _run(context_up, _subdir(tmp_path, "up"), monkeypatch)
+        on, totals = _run(context_fct, _subdir(tmp_path, "fct"), monkeypatch)
+        metrics = _fct_metrics(on, totals, case)
+        metrics["l1_ratio"] = metrics["l1"] / _fct_metrics(up, totals_up, case)["l1"]
+        return metrics
+
+    def test_fct_front(self, tmp_path, monkeypatch):
+        _check("fct_front", self._sharpness(
+            "front", "case='front' fct=True", "case='front' cE=0.0", tmp_path, monkeypatch))
+
+    def test_fct_slug(self, tmp_path, monkeypatch):
+        _check("fct_slug", self._sharpness(
+            "slug", "case='slug' fct=True", "case='slug' cE=0.0", tmp_path, monkeypatch))
+
+    def test_fct_slug_implicit(self, tmp_path, monkeypatch):
+        on, totals = _run("case='slug' fct=True fct_type='implicit'", tmp_path, monkeypatch)
+        _check("fct_slug_implicit", _fct_metrics(on, totals, "slug"))
+
+    def test_fct_slug_unstructured(self, tmp_path, monkeypatch):
+        _check("fct_slug_unstructured", self._sharpness(
+            "slug", "case='slug' fct=True mesh='unstructured'",
+            "case='slug' cE=0.0 mesh='unstructured'", tmp_path, monkeypatch))
+
+
+class TestFCTPerRock:
+    """FCT at rock interfaces (per-rock closure, C sand / ESF / C sand strip)."""
+
+    def test_fct_seal_holds(self, tmp_path, monkeypatch):
+        # the existing per-rock leak test with FCT on: the same rows must hold
+        archive, totals = _run(
+            "case='rock_column' per_rock_closure=True one_rock=False T=600.0 fct=True",
+            tmp_path, monkeypatch)
+        _check("rock_column", _seal_holds_metrics(archive, totals))
+        _, frames, f = _fields(archive)
+        _check("fct_rock_column", {"z_min": min(0.0, min(f["z"][i].min() for i in frames))})
+
+    def test_fct_seal_leaks_without_closure(self, tmp_path, monkeypatch):
+        archive, totals = _run(
+            "case='rock_column' per_rock_closure=False one_rock=False T=600.0 fct=True",
+            tmp_path, monkeypatch)
+        _check("rock_column_no_closure", _seal_leaks_metrics(archive, totals))
+
+    def test_fct_rock_front(self, tmp_path, monkeypatch):
+        # dissolved CO2 pushed through the C/ESF interface in single-phase brine:
+        # FCT acts at the multi-rock nodes (per-rock edge slots and closure)
+        runs = {}
+        for name, ctx in (("up", "case='rock_front'"), ("fct", "case='rock_front' fct=True")):
+            archive, totals = _run(ctx, _subdir(tmp_path, name), monkeypatch)
+            runs[name] = _rock_front_metrics(archive, totals)
+        metrics = dict(runs["fct"])
+        metrics["l1_ratio"] = runs["fct"]["l1"] / runs["up"]["l1"]
+        _check("fct_rock_front", metrics)
+
+
+Z0_ROCK, Z_IN_ROCK = 1.0e-4, 3.0e-4      # rock_front (m_comp_co2_p.py)
+LX_ROCK, Y_TOP_ROCK, PHI_ROCK = 0.02, 0.20, 0.435
+
+
+def _rock_front_metrics(archive, totals):
+    """rock_front at its end: L1 error of z against the step at
+    y_f = (moles in) / (moles per pore volume) / (phi LX), per jump and strip area;
+    the front position y_f; bounds; balances."""
+    x, elems = _mesh(archive)
+    _, frames, f = _fields(archive)
+    t, co2, h2o, co2_old, dt, bc_in, bc_out, bw_in, bw_out, h2o_old = totals.T
+    moles_per_pore_volume = (co2[0] + h2o[0]) / (PHI_ROCK * LX_ROCK * Y_TOP_ROCK)   # after step 1
+    y_f = (dt * (bc_in + bw_in)).sum() / moles_per_pore_volume / (PHI_ROCK * LX_ROCK)
+    z = f["z"][frames[-1]]
+    ze = np.where(x[:, 1] < y_f, Z_IN_ROCK, Z0_ROCK)
+    jump = Z_IN_ROCK - Z0_ROCK
+    metrics = {
+        "y_front": y_f,
+        "l1": (_node_area(x, elems) * np.abs(z - ze)).sum() / (jump * LX_ROCK * Y_TOP_ROCK),
+        "bound_excess": max(max(f["z"][i].max() - Z_IN_ROCK, Z0_ROCK - f["z"][i].min(), 0.0)
+                            for i in frames) / jump,
+    }
+    metrics.update(_balances(totals))
+    return metrics

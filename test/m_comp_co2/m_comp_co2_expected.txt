@@ -26,6 +26,14 @@
 #                      outside [min_r S_r, max_r S_r]
 #   interface_jump     min over the lower-interface nodes of max_r S_r - min_r S_r
 #   p_diff, z_diff     max|closure on - closure off| with no rock interfaces
+#   z_vs_off           fct_*: max|z with FCT - z without FCT (cE = 0)|
+#   l1                 fct_*: lumped-area L1 error of z against the exact solution
+#                      (front: the step at y = V t, per jump and column area;
+#                      slug: the moved square, per jump and square area)
+#   l1_ratio           fct_*: l1 with FCT / l1 of the upwind run (cE = 0)
+#   peak               fct_*: max (z - z0) / jump at the end
+#   bound_excess       fct_*: max over frames of how far z leaves [z0, z_in or
+#                      z_slug], per jump
 #
 # case                  metric             expected      tolerance
 static                  p_dev              0.000000e+00  1.0e-6    # exact steady state: the residual vanishes at the initial iterate
@@ -53,3 +61,56 @@ rock_column_no_closure  h2o_drift          1.195177e-11  1.0e-8    # as rock_col
 rock_column_no_closure  above_Sg           7.117432e-01  0.6       # > 0.1: without the closure the gas crosses the ESF
 rock_column_one_rock    p_diff             0.000000e+00  1.0e-9    # same deck run twice differs by up to 4.4e-11 Pa (SuperLU_DIST); 25x that
 rock_column_one_rock    z_diff             0.000000e+00  3.0e-16   # same, 1.2e-17 run to run; 25x that
+# Two-point open-boundary flux (OPEN_TOP_BOUNDARY.md).  Pass criteria set before
+# the implementation: the expected column is the target, the tolerance the criterion.
+open_top_flux           p_dev              0.000000e+00  3.0       # as open_top_stab2: hydrostatic within 3 Pa of a 9790 Pa column
+open_top_flux           z_dev              0.000000e+00  9.0e-7    # as hydrostatic: z stays z0 = 1e-5 within 9%
+open_top_flux           rest_flux          0.000000e+00  1.0e-9    # last-step H2O boundary flux x T over the H2O inventory
+open_top_flux           co2_balance        0.000000e+00  1.0e-8    # per step: CO2 storage change = dt x boundary flux, over the CO2 inventory
+open_top_flux           h2o_balance        0.000000e+00  1.0e-8    # the same for H2O
+throughflow             z_end_dev          0.000000e+00  1.0e-3    # after ~6.7 pore volumes z = z_in within 0.1%
+throughflow             co2_steady         0.000000e+00  1.0e-3    # last step: CO2 inflow = outflow within 0.1%
+throughflow             outflow_x          0.000000e+00  1.0e-3    # outflow CO2 / (CO2 + H2O) = the inflow composition within 0.1%
+throughflow             co2_balance        0.000000e+00  1.0e-8    # as open_top_flux
+throughflow             h2o_balance        0.000000e+00  1.0e-8    # as open_top_flux
+gas_vent                z_min              0.000000e+00  1.0e-12   # z never negative (positivity at z -> 0)
+gas_vent                gas_left           0.000000e+00  0.1       # < 10% of the initial free gas remains at 5e4 s
+gas_vent                co2_vented         -5.000000e-01 0.49      # CO2 inventory dropped by 1% to 99% (0 = nothing vented fails)
+gas_vent                co2_balance        0.000000e+00  1.0e-8    # as open_top_flux
+gas_vent                h2o_balance        0.000000e+00  1.0e-8    # as open_top_flux
+fct_compatible          z_vs_off           0.000000e+00  1.0e-12   # uniform z: no antidiffusive flux, FCT on = off to round-off (2.6e-15; X(z) depends weakly on p)
+fct_compatible          co2_balance        0.000000e+00  1.0e-8    # as open_top_flux
+fct_compatible          h2o_balance        0.000000e+00  1.0e-8    # as open_top_flux
+fct_two_phase           z_vs_off           0.000000e+00  1.0e-12   # no correction on any edge touching a two-phase node: FCT on = off
+fct_two_phase           co2_balance        0.000000e+00  1.0e-8    # as open_top_flux
+fct_two_phase           h2o_balance        0.000000e+00  1.0e-8    # as open_top_flux
+fct_front               l1                 5.040000e-02  5.0e-3    # semi-implicit FCT, Courant 0.2 (upwind 0.0955); 10% of the value
+fct_front               l1_ratio           5.280000e-01  7.0e-2    # FCT L1 at most 0.6 of upwind (design criterion)
+fct_front               peak               9.990000e-01  1.0e-2    # the plateau behind the front is kept
+fct_front               bound_excess       0.000000e+00  1.0e-3    # semi-implicit bounds are exact (measured 0)
+fct_front               co2_balance        0.000000e+00  1.0e-8    # as open_top_flux
+fct_front               h2o_balance        0.000000e+00  1.0e-8    # as open_top_flux
+fct_slug                l1                 6.964000e-01  5.0e-2    # structured 41 x 41 mesh (upwind 1.2176); 7% of the value
+fct_slug                l1_ratio           5.720000e-01  8.0e-2    # FCT L1 at most 0.65 of upwind
+fct_slug                peak               9.950000e-01  2.0e-2    # the square keeps its peak (upwind 0.68)
+fct_slug                bound_excess       0.000000e+00  1.0e-3    # 1.1e-4 measured = the flash's inflow X offset, upwind has it too
+fct_slug                co2_balance        0.000000e+00  1.0e-8    # as open_top_flux
+fct_slug                h2o_balance        0.000000e+00  1.0e-8    # as open_top_flux
+fct_slug_implicit       l1                 6.604000e-01  5.0e-2    # implicit FCT (two Newton solves), structured mesh; 7% of the value
+fct_slug_implicit       peak               9.980000e-01  2.0e-2    # as fct_slug
+fct_slug_implicit       bound_excess       0.000000e+00  1.0e-2    # implicit bounds are approximate (alpha from the low-order state): 7.0e-3 measured
+fct_slug_implicit       co2_balance        0.000000e+00  1.0e-8    # as open_top_flux
+fct_slug_implicit       h2o_balance        0.000000e+00  1.0e-8    # as open_top_flux
+fct_slug_unstructured   l1                 6.063000e-01  5.0e-2    # unstructured Delaunay mesh, h ~ 0.01 m (upwind 0.9845); 8% of the value
+fct_slug_unstructured   l1_ratio           6.160000e-01  8.0e-2    # FCT L1 at most 0.7 of upwind
+fct_slug_unstructured   peak               9.640000e-01  2.0e-2    # (upwind 0.71)
+fct_slug_unstructured   bound_excess       0.000000e+00  1.0e-3    # as fct_slug
+fct_slug_unstructured   co2_balance        0.000000e+00  1.0e-8    # as open_top_flux
+fct_slug_unstructured   h2o_balance        0.000000e+00  1.0e-8    # as open_top_flux
+fct_rock_column         z_min              0.000000e+00  1.0e-12   # rock_column (gas pool under the ESF) with FCT: z never negative; the rock_column rows must hold too
+fct_rock_front          y_front            1.159318e-01  1.0e-2    # the front is past the C/ESF interface (y = 0.10 m), inside the ESF
+fct_rock_front          l1                 5.480975e-02  5.5e-3    # per-rock closure on, semi-implicit FCT; 10% of the value
+fct_rock_front          l1_ratio           5.243029e-01  7.5e-2    # FCT L1 at most 0.6 of upwind across the rock interface
+fct_rock_front          bound_excess       0.000000e+00  1.0e-3    # semi-implicit bounds are exact; 1e-3 of the jump
+fct_rock_front          co2_balance        0.000000e+00  1.0e-6    # nl_atol_res 1e-9 on a ~1e-5 mol CO2 inventory: solver tolerance, not a leak (3.7e-8 measured)
+fct_rock_front          h2o_balance        0.000000e+00  1.0e-8    # as open_top_flux
