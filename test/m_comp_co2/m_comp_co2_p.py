@@ -24,7 +24,7 @@ Rest and conservation cases, 0.1 m x 1 m column, FCT off:
 Open p-Dirichlet boundary as a per-phase two-point flux for both components
 (numericalFluxType = m_comp_co2.NumericalFlux in the numerics deck; open CO2
 faces: getDBC_z = inflow composition, CO2 advective flux None, 'outFlow'; see
-proteus/m_comp_co2/OPEN_TOP_BOUNDARY.md), same column:
+proteus/kernels/OPEN_TOP_BOUNDARY.md), same column:
 
   open_top_flux   open_top_stab2 with the two-point boundary flux: at rest,
                   the boundary flux must vanish and z must stay z0
@@ -40,9 +40,9 @@ proteus/m_comp_co2/OPEN_TOP_BOUNDARY.md), same column:
                   dissolved CO2 (z = 2e-4 in 1e-5) moves diagonally (2-D FCT test)
 
 Option fct=True (STAB 2 cases): semi-implicit composition FCT
-(proteus/m_comp_co2/FCT_COMPOSITION.md); it needs cE = 0, which it sets.
+(proteus/kernels/FCT_COMPOSITION.md); it needs cE = 0, which it sets.
 
-Per-rock nodal closure (proteus/m_comp_co2/Z_ACROSS_ROCK_INTERFACES.md):
+Per-rock nodal closure (proteus/kernels/Z_ACROSS_ROCK_INTERFACES.md):
 
   rock_column     0.02 m x 0.2 m strip, C sand / ESF / C sand, closed, free
                   gas starting 0.02 m below the ESF.  The pooled gas column
@@ -55,7 +55,7 @@ Per-rock nodal closure (proteus/m_comp_co2/Z_ACROSS_ROCK_INTERFACES.md):
 """
 from proteus import Context, Domain
 from proteus.default_p import *
-from proteus.m_comp_co2 import m_comp_co2
+from proteus.kernels import m_comp_co2
 
 import numpy as np
 
