@@ -269,6 +269,13 @@ class Coefficients(proteus.TransportCoefficients.TC_base):
                  # the limited antidiffusive flux, alpha frozen); FCT_COMPOSITION.md
                  FCT_TYPE='semi-implicit',
                  num_fct_iter=1,
+                 # Open-boundary two-point flux (m_comp_co2.NumericalFlux), STAB=0
+                 # and STAB=2: L [m] > 0 scales the transmissibility to the outside
+                 # state by L/h_perp, T_b = w 2 K_n L / h_perp^2, so the node
+                 # approaches the outside state at O(h^2) instead of O(h) (second
+                 # order with the Galerkin interior); 0 (default) keeps
+                 # T_b = w 2 K_n / h_perp.  Use L of the order of the domain size.
+                 two_point_length=0.0,
                  # FOR ENTROPY VISCOSITY
                  cE=1.0,
                  uL=0.0,
@@ -606,6 +613,9 @@ class Coefficients(proteus.TransportCoefficients.TC_base):
         if FCT_TYPE not in ('semi-implicit', 'implicit'):
             raise ValueError("FCT_TYPE must be 'semi-implicit' or 'implicit', not %r" % (FCT_TYPE,))
         self.FCT_TYPE = FCT_TYPE
+        if two_point_length < 0.0:
+            raise ValueError("m_comp_co2: two_point_length must be >= 0, not %r" % (two_point_length,))
+        self.two_point_length = float(two_point_length)
         self.num_fct_iter=num_fct_iter
         self.uL = uL
         self.uR = uR
@@ -3503,6 +3513,7 @@ class LevelModel(proteus.Transport.OneLevelTransport):
         # numerical-flux class (numericalFluxType = m_comp_co2.NumericalFlux);
         # the comp-1 advective-flux flags/values tell the CO2 row what to do there.
         argsDict["twoPointBoundaryFlux"] = int(getattr(self.numericalFlux, 'twoPointBoundaryFlux', False))
+        argsDict["twoPointLength"] = self.coefficients.two_point_length
         argsDict["isAdvectiveFluxBoundary_n"] = self.ebqe[('advectiveFlux_bc_flag',1)]
         argsDict["ebqe_bc_advectiveFlux_n_ext"] = self.ebqe[('advectiveFlux_bc',1)]
         argsDict["boundary_flux_node"] = self.boundary_flux_node
@@ -4079,6 +4090,7 @@ class LevelModel(proteus.Transport.OneLevelTransport):
         # numerical-flux class (numericalFluxType = m_comp_co2.NumericalFlux);
         # the comp-1 advective-flux flags/values tell the CO2 row what to do there.
         argsDict["twoPointBoundaryFlux"] = int(getattr(self.numericalFlux, 'twoPointBoundaryFlux', False))
+        argsDict["twoPointLength"] = self.coefficients.two_point_length
         argsDict["isAdvectiveFluxBoundary_n"] = self.ebqe[('advectiveFlux_bc_flag',1)]
         argsDict["ebqe_bc_advectiveFlux_n_ext"] = self.ebqe[('advectiveFlux_bc',1)]
         argsDict["boundary_flux_node"] = self.boundary_flux_node
@@ -4269,6 +4281,10 @@ class LevelModel(proteus.Transport.OneLevelTransport):
         argsDict["LUMPED_MASS_MATRIX"] = self.coefficients.LUMPED_MASS_MATRIX
         argsDict["VMS"] = self.coefficients.VMS
         argsDict["PSK_TYPE"] = self.coefficients.PSK_TYPE
+        # open p-Dirichlet boundary (STAB=0 two-point pass in calculateJacobian)
+        argsDict["twoPointBoundaryFlux"] = int(getattr(self.numericalFlux, 'twoPointBoundaryFlux', False))
+        argsDict["twoPointLength"] = self.coefficients.two_point_length
+        argsDict["isAdvectiveFluxBoundary_n"] = self.ebqe[('advectiveFlux_bc_flag',1)]
         #argsDict["anb_seepage_flux"] = self.coefficients.anb_seepage_flux
 
         self.calculateJacobian(argsDict)

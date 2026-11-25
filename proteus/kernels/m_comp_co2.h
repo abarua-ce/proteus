@@ -536,6 +536,13 @@ inline void exteriorNumericalFlux2(const double &bc_flux, proteus_csr_index_t ro
     proteus::pyarray<double> &ebqe_u                                     = args.array<double>("ebqe_u");
     proteus::pyarray<double> &ebqe_theta                                 = args.array<double>("ebqe_theta");
     proteus::pyarray<double> &ebqe_flux                                  = args.array<double>("ebqe_flux");
+    // Open p-Dirichlet boundary (numericalFluxType = m_comp_co2.NumericalFlux):
+    // the per-phase two-point flux of both components, as in the STAB=2 path.
+    const int twoPointBoundaryFlux = args.scalar<int>("twoPointBoundaryFlux");
+    const double twoPointLength    = args.scalar<double>("twoPointLength");   // T_b scaling
+    proteus::pyarray<int>    &isAdvectiveFluxBoundary_n                  = args.array<int>("isAdvectiveFluxBoundary_n");
+    proteus::pyarray<double> &ebqe_bc_advectiveFlux_n_ext                = args.array<double>("ebqe_bc_advectiveFlux_n_ext");
+    proteus::pyarray<double> &boundary_flux_node                         = args.array<double>("boundary_flux_node");
     // VMS
     double VMS = args.scalar<double>("VMS");
     // PARAMETERS FOR EDGE BASED STABILIZATION
@@ -972,6 +979,10 @@ inline void exteriorNumericalFlux2(const double &bc_flux, proteus_csr_index_t ro
           }
         }
         ebqe_flux.data()[ebNE_kb] = flux_ext;
+        // With the two-point flux no p-Dirichlet point gets this flux: on an open
+        // face the two-point pass below carries it, and a point of a face that is
+        // not open (e.g. the corner of a side wall) is a wall.
+        const bool tp_skip0 = twoPointBoundaryFlux && !isSeepageFace.data()[ebNE] && isDOFBoundary_u.data()[ebNE_kb];
 
         anb_seepage_flux             = seepagefluxcalculator(anb_seepage_flux, isSeepageFace.data()[ebNE], dS, flux_ext);
         anb_seepage_flux_n.data()[0] = anb_seepage_flux;
@@ -980,7 +991,7 @@ inline void exteriorNumericalFlux2(const double &bc_flux, proteus_csr_index_t ro
         //update residuals
         //
         for (int i = 0; i < nDOF_test_element; i++) {
-          elementResidual_u[i] += ck.ExteriorElementBoundaryFlux(flux_ext, u_test_dS[i]);
+          elementResidual_u[i] += ck.ExteriorElementBoundaryFlux(tp_skip0 ? 0.0 : flux_ext, u_test_dS[i]);
         } //i
       } //kb
 
@@ -1194,6 +1205,15 @@ inline void exteriorNumericalFlux2(const double &bc_flux, proteus_csr_index_t ro
       double elementResidual_n_eb[nDOF_test_element];
       for (int i = 0; i < nDOF_test_element; i++) elementResidual_n_eb[i] = 0.0;
 
+      // Open p-Dirichlet face with the two-point flux: its CO2 flux is assembled
+      // with the H2O flux in the two-point pass below.
+      if (twoPointBoundaryFlux && !isSeepageFace.data()[ebNE]) {
+        bool face_open1 = true;
+        for (int k2 = 0; k2 < nQuadraturePoints_elementBoundary; k2++)
+          face_open1 = face_open1 && isDOFBoundary_u.data()[ebNE * nQuadraturePoints_elementBoundary + k2];
+        if (face_open1) continue;
+      }
+
       for (int kb = 0; kb < nQuadraturePoints_elementBoundary; kb++) {
         const proteus_index_t ebNE_kb            = ebNE * nQuadraturePoints_elementBoundary + kb;
         const int ebN_local_kb       = ebN_local * nQuadraturePoints_elementBoundary + kb;
@@ -1235,7 +1255,10 @@ inline void exteriorNumericalFlux2(const double &bc_flux, proteus_csr_index_t ro
         ck.gradFromDOF(u_dof_n.data(), &u_l2g.data()[eN_nDOF_trial_element],
                        u_grad_trial_trace_b, grad_u_n_ext_b);
 
-        const int    isDir_n      = isDOFBoundary_n.data()[ebNE_kb];
+        // With the two-point flux a p-Dirichlet point gets no Nitsche term (its face
+        // is open and was skipped, or it is a wall point of a face that is not open).
+        const int    isDir_n      = (twoPointBoundaryFlux && isDOFBoundary_u.data()[ebNE_kb])
+                                  ? 0 : isDOFBoundary_n.data()[ebNE_kb];
         const double bc_u_n_ext_b = isDir_n * ebqe_bc_u_n_ext.data()[ebNE_kb]
                                   + (1 - isDir_n) * u_n_ext_b;
 
@@ -1312,6 +1335,154 @@ inline void exteriorNumericalFlux2(const double &bc_flux, proteus_csr_index_t ro
         globalResidual.data()[offset_n + stride_n * gi] += elementResidual_n_eb[i];
       }
     } // ebNE
+
+    // ============================================================================
+    // Open p-Dirichlet boundary, STAB=0 (numericalFluxType = m_comp_co2.NumericalFlux).
+    // The per-phase two-point flux of the STAB=2 boundary pass (see
+    // calculateResidual_entropy_viscosity and OPEN_TOP_BOUNDARY.md), for face f
+    // (rock r of its element) and vertex i:
+    //   T_b = w_i 2 K_n / h_perp (x L/h_perp if two_point_length L > 0),  w_i = int_f N_i dS,  h_perp = nSpace |e| / |f|
+    //   dPhi_a = p_BC - p_i,  dPhi_g = (p_BC + p_c^E) - (p_i + p_c,i)
+    //   B_w = T_b (lwg_up dPhi_g + lwa_up dPhi_a),  B_c = T_b (lam_g,up dPhi_g + lam_a,up dPhi_a)
+    // outflow: node i with the uniform closure of rock r (STAB=0 has no per-rock
+    // closure; with Lobatto quadrature its interior flash is nodal, as here);
+    // inflow: the exterior state E = flash of (p_BC, z_BC) with the closure of rock
+    // r, p_c^E = p_c,r(S_g^E) if S_g^E > 0 else 0.  A CO2 advective flux set on the
+    // face replaces B_c.  Diagonal Jacobian in calculateJacobian (same pass).
+    // boundary_flux_node: B_c then B_w per node, positive into the domain.
+    // ============================================================================
+    const proteus_index_t nNodes_tp = u_dof_n.size();
+    const bool have_bf = (boundary_flux_node.size() >= (size_t)(2 * nNodes_tp));
+    if (have_bf)
+      for (proteus_index_t s = 0; s < 2 * nNodes_tp; ++s) boundary_flux_node.data()[s] = 0.0;
+    if (twoPointBoundaryFlux) {
+      std::vector<char>   face_open(nExteriorElementBoundaries_global, 0);
+      std::vector<double> pbc_num(nNodes_tp, 0.0), pbc_den(nNodes_tp, 0.0);
+      std::vector<double> zbc_num(nNodes_tp, 0.0), zbc_den(nNodes_tp, 0.0);
+      for (proteus_index_t ebNE = 0; ebNE < nExteriorElementBoundaries_global; ebNE++) {
+        bool open = !isSeepageFace.data()[ebNE];
+        for (int kb = 0; kb < nQuadraturePoints_elementBoundary; kb++)
+          open = open && isDOFBoundary_u.data()[ebNE * nQuadraturePoints_elementBoundary + kb];
+        if (!open) continue;
+        face_open[ebNE] = 1;
+        const proteus_index_t ebN = exteriorElementBoundariesArray.data()[ebNE];
+        const proteus_index_t eN  = elementBoundaryElementsArray.data()[ebN * 2 + 0];
+        const int ebN_local = elementBoundaryLocalElementBoundariesArray.data()[ebN * 2 + 0];
+        for (int kb = 0; kb < nQuadraturePoints_elementBoundary; kb++) {
+          const proteus_index_t ebNE_kb = ebNE * nQuadraturePoints_elementBoundary + kb;
+          const int ebN_local_kb = ebN_local * nQuadraturePoints_elementBoundary + kb;
+          double jac_b[nSpace * nSpace], jacDet_b, jacInv_b[nSpace * nSpace];
+          double boundaryJac_bb[nSpace * (nSpace - 1)], metricTensor_bb[(nSpace - 1) * (nSpace - 1)];
+          double metricTensorDetSqrt_bb, normal_bb[3], x_bb, y_bb, z_bb;
+          ck.calculateMapping_elementBoundary(eN, ebN_local, kb, ebN_local_kb,
+              mesh_dof.data(), mesh_l2g.data(), mesh_trial_trace_ref.data(),
+              mesh_grad_trial_trace_ref.data(), boundaryJac_ref.data(),
+              jac_b, jacDet_b, jacInv_b, boundaryJac_bb, metricTensor_bb,
+              metricTensorDetSqrt_bb, normal_ref.data(), normal_bb, x_bb, y_bb, z_bb);
+          const double dS_bb = metricTensorDetSqrt_bb * dS_ref.data()[kb];
+          for (int a = 0; a < nDOF_trial_element; a++) {
+            const double w = u_trial_trace_ref.data()[ebN_local_kb * nDOF_test_element + a] * dS_bb;
+            const proteus_index_t gv = u_l2g.data()[eN * nDOF_trial_element + a];
+            pbc_num[gv] += ebqe_bc_u_ext.data()[ebNE_kb] * w;
+            pbc_den[gv] += w;
+            if (isDOFBoundary_n.data()[ebNE_kb]) {
+              zbc_num[gv] += ebqe_bc_u_n_ext.data()[ebNE_kb] * w;
+              zbc_den[gv] += w;
+            }
+          }
+        }
+      }
+      for (proteus_index_t ebNE = 0; ebNE < nExteriorElementBoundaries_global; ebNE++) {
+        if (!face_open[ebNE]) continue;
+        const proteus_index_t ebN = exteriorElementBoundariesArray.data()[ebNE];
+        const proteus_index_t eN  = elementBoundaryElementsArray.data()[ebN * 2 + 0];
+        const int ebN_local = elementBoundaryLocalElementBoundariesArray.data()[ebN * 2 + 0];
+        const int mat_f = elementMaterialTypes.data()[eN];
+        double vol_e = 0.0;
+        for (int k = 0; k < nQuadraturePoints_element; k++) {
+          double jac[nSpace * nSpace], jacDet, jacInv[nSpace * nSpace], x_e, y_e, z_e;
+          ck.calculateMapping_element(eN, k, mesh_dof.data(), mesh_l2g.data(),
+                                      mesh_trial_ref.data(), mesh_grad_trial_ref.data(),
+                                      jac, jacDet, jacInv, x_e, y_e, z_e);
+          vol_e += std::fabs(jacDet) * dV_ref.data()[k];
+        }
+        double area_f = 0.0, normal_f[3] = {0.0, 0.0, 0.0};
+        double w_a[nDOF_trial_element], gset_a[nDOF_trial_element];
+        for (int a = 0; a < nDOF_trial_element; a++) { w_a[a] = 0.0; gset_a[a] = 0.0; }
+        bool co2_set = true;
+        for (int kb = 0; kb < nQuadraturePoints_elementBoundary; kb++) {
+          const proteus_index_t ebNE_kb = ebNE * nQuadraturePoints_elementBoundary + kb;
+          const int ebN_local_kb = ebN_local * nQuadraturePoints_elementBoundary + kb;
+          double jac_b[nSpace * nSpace], jacDet_b, jacInv_b[nSpace * nSpace];
+          double boundaryJac_bb[nSpace * (nSpace - 1)], metricTensor_bb[(nSpace - 1) * (nSpace - 1)];
+          double metricTensorDetSqrt_bb, normal_bb[3], x_bb, y_bb, z_bb;
+          ck.calculateMapping_elementBoundary(eN, ebN_local, kb, ebN_local_kb,
+              mesh_dof.data(), mesh_l2g.data(), mesh_trial_trace_ref.data(),
+              mesh_grad_trial_trace_ref.data(), boundaryJac_ref.data(),
+              jac_b, jacDet_b, jacInv_b, boundaryJac_bb, metricTensor_bb,
+              metricTensorDetSqrt_bb, normal_ref.data(), normal_bb, x_bb, y_bb, z_bb);
+          const double dS_bb = metricTensorDetSqrt_bb * dS_ref.data()[kb];
+          area_f += dS_bb;
+          for (int I = 0; I < nSpace; I++) normal_f[I] = normal_bb[I];   // affine face: constant
+          const bool set_kb = !isDOFBoundary_n.data()[ebNE_kb] && isAdvectiveFluxBoundary_n.data()[ebNE_kb];
+          co2_set = co2_set && set_kb;
+          for (int a = 0; a < nDOF_trial_element; a++) {
+            const double N_dS = u_trial_trace_ref.data()[ebN_local_kb * nDOF_test_element + a] * dS_bb;
+            w_a[a] += N_dS;
+            if (set_kb) gset_a[a] += ebqe_bc_advectiveFlux_n_ext.data()[ebNE_kb] * N_dS;
+          }
+        }
+        const double h_perp = nSpace * vol_e / area_f;
+        double K_n = 0.0;
+        for (int I = 0; I < nSpace; I++)
+          for (proteus_csr_index_t ii = a_rowptr.data()[I]; ii < a_rowptr.data()[I + 1]; ii++)
+            K_n += normal_f[I] * KWs.data()[mat_f * nnz + ii] * normal_f[a_colind.data()[ii]];
+        const double phi_f     = thetaR.data()[mat_f] + thetaSR.data()[mat_f];
+        const double Se_trap_f = 1.0 - S_gr.data()[mat_f] / (1.0 - thetaR.data()[mat_f] / phi_f);
+        const double cg_f      = krn_end.data()[mat_f] / mu_n;
+        for (int a = 0; a < nDOF_trial_element; a++) {
+          if (w_a[a] <= 0.0) continue;                    // the vertex not on this face
+          const proteus_index_t i = u_l2g.data()[eN * nDOF_trial_element + a];
+          // two_point_length L > 0: T_b = w 2 K_n L / h_perp^2 (O(h^2) gap to the outside state)
+          const double T_b  = w_a[a] * 2.0 * K_n / h_perp * (twoPointLength > 0.0 ? twoPointLength / h_perp : 1.0);
+          const double p_i  = u_dof.data()[i];
+          const double p_bc = pbc_num[i] / pbc_den[i];
+          const double z_in = (zbc_den[i] > 0.0) ? zbc_num[i] / zbc_den[i] : 0.0;
+          // node i (outflow state) and the exterior state E (inflow state, data)
+          const NodeClosure Ci = evaluateNodeClosure(
+              alpha.data()[mat_f], n.data()[mat_f], thetaR.data()[mat_f], thetaSR.data()[mat_f],
+              bc_Se_min.data()[mat_f], Se_trap_f, cg_f, p_i, u_dof_n.data()[i],
+              false, 0.0, 0.0, 0.0, false, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0);
+          const NodeClosure E = evaluateNodeClosure(
+              alpha.data()[mat_f], n.data()[mat_f], thetaR.data()[mat_f], thetaSR.data()[mat_f],
+              bc_Se_min.data()[mat_f], Se_trap_f, cg_f, p_bc, z_in,
+              false, 0.0, 0.0, 0.0, false, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0);
+          const double pc_E   = (E.S_g > 0.0) ? E.pc : 0.0;
+          const double dPhi_a = p_bc - p_i;
+          const double dPhi_g = (p_bc + pc_E) - (p_i + Ci.pc);
+          const bool   out_a  = (dPhi_a < 0.0), out_g = (dPhi_g < 0.0);
+          const double lam_a_up = out_a ? Ci.lam_a : E.lam_a;
+          const double lwa_up   = out_a ? Ci.lwa   : E.lwa;
+          const double lam_g_up = out_g ? Ci.lam_g : E.lam_g;
+          const double lwg_up   = out_g ? Ci.lwg   : E.lwg;
+          const double B_c = T_b * (lam_g_up * dPhi_g + lam_a_up * dPhi_a);
+          const double B_w = T_b * (lwg_up   * dPhi_g + lwa_up   * dPhi_a);
+          globalResidual.data()[offset_u + stride_u * i] -= B_w;
+          double B_c_applied;
+          if (co2_set) {
+            B_c_applied = -gset_a[a];
+            globalResidual.data()[offset_n + stride_n * i] += gset_a[a];
+          } else {
+            B_c_applied = B_c;
+            globalResidual.data()[offset_n + stride_n * i] -= B_c;
+          }
+          if (have_bf) {
+            boundary_flux_node.data()[i]             += B_c_applied;
+            boundary_flux_node.data()[nNodes_tp + i] += B_w;
+          }
+        }
+      }
+    }
   }
 
   void calculateJacobian(arguments_dict &args)
@@ -1441,6 +1612,10 @@ inline void exteriorNumericalFlux2(const double &bc_flux, proteus_csr_index_t ro
     proteus::pyarray<double> &ebqe_bc_flux_ext                           = args.array<double>("ebqe_bc_flux_ext");
     proteus::pyarray<proteus_csr_index_t>    &csrColumnOffsets_eb_u_u                    = args.array<proteus_csr_index_t>("csrColumnOffsets_eb_u_u");
     int                  LUMPED_MASS_MATRIX                         = args.scalar<int>("LUMPED_MASS_MATRIX");
+    // Open p-Dirichlet boundary (m_comp_co2.NumericalFlux): two-point pass at the end.
+    const int twoPointBoundaryFlux = args.scalar<int>("twoPointBoundaryFlux");
+    const double twoPointLength    = args.scalar<double>("twoPointLength");   // T_b scaling
+    proteus::pyarray<int>    &isAdvectiveFluxBoundary_n                  = args.array<int>("isAdvectiveFluxBoundary_n");
     assert(a_rowptr.data()[nSpace] == nnz);
     assert(a_rowptr.data()[nSpace] == nSpace);
     double Ct_sge = 4.0;
@@ -1721,7 +1896,9 @@ inline void exteriorNumericalFlux2(const double &bc_flux, proteus_csr_index_t ro
         // Nonzero only on Dirichlet-p faces; no-flow faces contribute 0.
         double fluxJacobian_u_n[nDOF_trial_element];
         for (int j = 0; j < nDOF_trial_element; j++) { fluxJacobian_u_u[j] = 0.0; fluxJacobian_u_n[j] = 0.0; }
-        if (isDOFBoundary_u.data()[ebNE_kb]) {
+        // With the two-point flux a p-Dirichlet point gets no trace/penalty flux
+        // (matches the residual; the two-point pass at the end carries it).
+        if (isDOFBoundary_u.data()[ebNE_kb] && !(twoPointBoundaryFlux && !isSeepageFace.data()[ebNE])) {
           double grad_u_n_ext[nSpace];
           ck.gradFromDOF(u_dof_n.data(), &u_l2g.data()[eN_nDOF_trial_element],
                          u_grad_trial_trace, grad_u_n_ext);
@@ -2078,6 +2255,14 @@ inline void exteriorNumericalFlux2(const double &bc_flux, proteus_csr_index_t ro
           elementJacobian_n_w_eb[i][j] = 0.0;
         }
 
+      // Open p-Dirichlet face with the two-point flux: Jacobian in the pass below.
+      if (twoPointBoundaryFlux && !isSeepageFace.data()[ebNE]) {
+        bool face_open1 = true;
+        for (int k2 = 0; k2 < nQuadraturePoints_elementBoundary; k2++)
+          face_open1 = face_open1 && isDOFBoundary_u.data()[ebNE * nQuadraturePoints_elementBoundary + k2];
+        if (face_open1) continue;
+      }
+
       for (int kb = 0; kb < nQuadraturePoints_elementBoundary; kb++) {
         const proteus_index_t ebNE_kb            = ebNE * nQuadraturePoints_elementBoundary + kb;
         const int ebN_local_kb       = ebN_local * nQuadraturePoints_elementBoundary + kb;
@@ -2117,7 +2302,8 @@ inline void exteriorNumericalFlux2(const double &bc_flux, proteus_csr_index_t ro
         ck.gradFromDOF(u_dof_n.data(), &u_l2g.data()[eN_nDOF_trial_element],
                        u_grad_trial_trace_b, grad_u_n_ext_b);
 
-        const int    isDir_n  = isDOFBoundary_n.data()[ebNE_kb];
+        const int    isDir_n  = (twoPointBoundaryFlux && isDOFBoundary_u.data()[ebNE_kb])
+                              ? 0 : isDOFBoundary_n.data()[ebNE_kb];   // as the residual
         const double penalty  = ebqe_penalty_ext.data()[ebNE_kb];
 
         // ====================================================================
@@ -2249,6 +2435,147 @@ inline void exteriorNumericalFlux2(const double &bc_flux, proteus_csr_index_t ro
         }
       }
     } // ebNE
+
+    // ============================================================================
+    // Open p-Dirichlet boundary, STAB=0: Jacobian of the two-point pass at the end
+    // of calculateResidual (same faces, weights and states).  B depends only on
+    // (p_i, z_i); p_BC, z_BC and the exterior state are data, so only the (i, i)
+    // entry of each block gets a term, reached through the face element's own
+    // vertex a (test = trial = a):
+    //   dB/dv = T_b sum_alpha [ lam_up dDPhi_alpha/dv + 1[out_alpha] dlam_i/dv DPhi_alpha ]
+    //   dDPhi_a/dp = -1,  dDPhi_g/dp = -1 - dpc_i/dp,  dDPhi_g/dz = -dpc_i/dz
+    // ============================================================================
+    if (twoPointBoundaryFlux) {
+      const proteus_index_t nNodes_tp = u_dof_n.size();
+      std::vector<char>   face_open(nExteriorElementBoundaries_global, 0);
+      std::vector<double> pbc_num(nNodes_tp, 0.0), pbc_den(nNodes_tp, 0.0);
+      std::vector<double> zbc_num(nNodes_tp, 0.0), zbc_den(nNodes_tp, 0.0);
+      for (proteus_index_t ebNE = 0; ebNE < nExteriorElementBoundaries_global; ebNE++) {
+        bool open = !isSeepageFace.data()[ebNE];
+        for (int kb = 0; kb < nQuadraturePoints_elementBoundary; kb++)
+          open = open && isDOFBoundary_u.data()[ebNE * nQuadraturePoints_elementBoundary + kb];
+        if (!open) continue;
+        face_open[ebNE] = 1;
+        const proteus_index_t ebN = exteriorElementBoundariesArray.data()[ebNE];
+        const proteus_index_t eN  = elementBoundaryElementsArray.data()[ebN * 2 + 0];
+        const int ebN_local = elementBoundaryLocalElementBoundariesArray.data()[ebN * 2 + 0];
+        for (int kb = 0; kb < nQuadraturePoints_elementBoundary; kb++) {
+          const proteus_index_t ebNE_kb = ebNE * nQuadraturePoints_elementBoundary + kb;
+          const int ebN_local_kb = ebN_local * nQuadraturePoints_elementBoundary + kb;
+          double jac_b[nSpace * nSpace], jacDet_b, jacInv_b[nSpace * nSpace];
+          double boundaryJac_bb[nSpace * (nSpace - 1)], metricTensor_bb[(nSpace - 1) * (nSpace - 1)];
+          double metricTensorDetSqrt_bb, normal_bb[3], x_bb, y_bb, z_bb;
+          ck.calculateMapping_elementBoundary(eN, ebN_local, kb, ebN_local_kb,
+              mesh_dof.data(), mesh_l2g.data(), mesh_trial_trace_ref.data(),
+              mesh_grad_trial_trace_ref.data(), boundaryJac_ref.data(),
+              jac_b, jacDet_b, jacInv_b, boundaryJac_bb, metricTensor_bb,
+              metricTensorDetSqrt_bb, normal_ref.data(), normal_bb, x_bb, y_bb, z_bb);
+          const double dS_bb = metricTensorDetSqrt_bb * dS_ref.data()[kb];
+          for (int a = 0; a < nDOF_trial_element; a++) {
+            const double w = u_trial_trace_ref.data()[ebN_local_kb * nDOF_test_element + a] * dS_bb;
+            const proteus_index_t gv = u_l2g.data()[eN * nDOF_trial_element + a];
+            pbc_num[gv] += ebqe_bc_u_ext.data()[ebNE_kb] * w;
+            pbc_den[gv] += w;
+            if (isDOFBoundary_n.data()[ebNE_kb]) {
+              zbc_num[gv] += ebqe_bc_u_n_ext.data()[ebNE_kb] * w;
+              zbc_den[gv] += w;
+            }
+          }
+        }
+      }
+      for (proteus_index_t ebNE = 0; ebNE < nExteriorElementBoundaries_global; ebNE++) {
+        if (!face_open[ebNE]) continue;
+        const proteus_index_t ebN = exteriorElementBoundariesArray.data()[ebNE];
+        const proteus_index_t eN  = elementBoundaryElementsArray.data()[ebN * 2 + 0];
+        const int ebN_local = elementBoundaryLocalElementBoundariesArray.data()[ebN * 2 + 0];
+        const int mat_f = elementMaterialTypes.data()[eN];
+        double vol_e = 0.0;
+        for (int k = 0; k < nQuadraturePoints_element; k++) {
+          double jac[nSpace * nSpace], jacDet, jacInv[nSpace * nSpace], x_e, y_e, z_e;
+          ck.calculateMapping_element(eN, k, mesh_dof.data(), mesh_l2g.data(),
+                                      mesh_trial_ref.data(), mesh_grad_trial_ref.data(),
+                                      jac, jacDet, jacInv, x_e, y_e, z_e);
+          vol_e += std::fabs(jacDet) * dV_ref.data()[k];
+        }
+        double area_f = 0.0, normal_f[3] = {0.0, 0.0, 0.0};
+        double w_a[nDOF_trial_element];
+        for (int a = 0; a < nDOF_trial_element; a++) w_a[a] = 0.0;
+        bool co2_set = true;
+        for (int kb = 0; kb < nQuadraturePoints_elementBoundary; kb++) {
+          const proteus_index_t ebNE_kb = ebNE * nQuadraturePoints_elementBoundary + kb;
+          const int ebN_local_kb = ebN_local * nQuadraturePoints_elementBoundary + kb;
+          double jac_b[nSpace * nSpace], jacDet_b, jacInv_b[nSpace * nSpace];
+          double boundaryJac_bb[nSpace * (nSpace - 1)], metricTensor_bb[(nSpace - 1) * (nSpace - 1)];
+          double metricTensorDetSqrt_bb, normal_bb[3], x_bb, y_bb, z_bb;
+          ck.calculateMapping_elementBoundary(eN, ebN_local, kb, ebN_local_kb,
+              mesh_dof.data(), mesh_l2g.data(), mesh_trial_trace_ref.data(),
+              mesh_grad_trial_trace_ref.data(), boundaryJac_ref.data(),
+              jac_b, jacDet_b, jacInv_b, boundaryJac_bb, metricTensor_bb,
+              metricTensorDetSqrt_bb, normal_ref.data(), normal_bb, x_bb, y_bb, z_bb);
+          const double dS_bb = metricTensorDetSqrt_bb * dS_ref.data()[kb];
+          area_f += dS_bb;
+          for (int I = 0; I < nSpace; I++) normal_f[I] = normal_bb[I];
+          co2_set = co2_set && !isDOFBoundary_n.data()[ebNE_kb] && isAdvectiveFluxBoundary_n.data()[ebNE_kb];
+          for (int a = 0; a < nDOF_trial_element; a++)
+            w_a[a] += u_trial_trace_ref.data()[ebN_local_kb * nDOF_test_element + a] * dS_bb;
+        }
+        const double h_perp = nSpace * vol_e / area_f;
+        double K_n = 0.0;
+        for (int I = 0; I < nSpace; I++)
+          for (proteus_csr_index_t ii = a_rowptr.data()[I]; ii < a_rowptr.data()[I + 1]; ii++)
+            K_n += normal_f[I] * KWs.data()[mat_f * nnz + ii] * normal_f[a_colind.data()[ii]];
+        const double phi_f     = thetaR.data()[mat_f] + thetaSR.data()[mat_f];
+        const double Se_trap_f = 1.0 - S_gr.data()[mat_f] / (1.0 - thetaR.data()[mat_f] / phi_f);
+        const double cg_f      = krn_end.data()[mat_f] / mu_n;
+        for (int a = 0; a < nDOF_trial_element; a++) {
+          if (w_a[a] <= 0.0) continue;
+          const proteus_index_t i = u_l2g.data()[eN * nDOF_trial_element + a];
+          // two_point_length L > 0: T_b = w 2 K_n L / h_perp^2 (O(h^2) gap to the outside state)
+          const double T_b  = w_a[a] * 2.0 * K_n / h_perp * (twoPointLength > 0.0 ? twoPointLength / h_perp : 1.0);
+          const double p_i  = u_dof.data()[i];
+          const double p_bc = pbc_num[i] / pbc_den[i];
+          const double z_in = (zbc_den[i] > 0.0) ? zbc_num[i] / zbc_den[i] : 0.0;
+          const NodeClosure Ci = evaluateNodeClosure(
+              alpha.data()[mat_f], n.data()[mat_f], thetaR.data()[mat_f], thetaSR.data()[mat_f],
+              bc_Se_min.data()[mat_f], Se_trap_f, cg_f, p_i, u_dof_n.data()[i],
+              false, 0.0, 0.0, 0.0, false, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0);
+          const NodeClosure E = evaluateNodeClosure(
+              alpha.data()[mat_f], n.data()[mat_f], thetaR.data()[mat_f], thetaSR.data()[mat_f],
+              bc_Se_min.data()[mat_f], Se_trap_f, cg_f, p_bc, z_in,
+              false, 0.0, 0.0, 0.0, false, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0);
+          const double pc_E   = (E.S_g > 0.0) ? E.pc : 0.0;
+          const double dPhi_a = p_bc - p_i;
+          const double dPhi_g = (p_bc + pc_E) - (p_i + Ci.pc);
+          const bool   out_a  = (dPhi_a < 0.0), out_g = (dPhi_g < 0.0);
+          const double lam_a_up = out_a ? Ci.lam_a : E.lam_a;
+          const double lwa_up   = out_a ? Ci.lwa   : E.lwa;
+          const double lam_g_up = out_g ? Ci.lam_g : E.lam_g;
+          const double lwg_up   = out_g ? Ci.lwg   : E.lwg;
+          const double ddPhia_dp = -1.0;
+          const double ddPhig_dp = -1.0 - Ci.dpc_dp, ddPhig_dz = -Ci.dpc_dz;
+          double dBc_dp = T_b * (lam_g_up * ddPhig_dp + lam_a_up * ddPhia_dp);
+          double dBc_dz = T_b * (lam_g_up * ddPhig_dz);
+          double dBw_dp = T_b * (lwg_up * ddPhig_dp + lwa_up * ddPhia_dp);
+          double dBw_dz = T_b * (lwg_up * ddPhig_dz);
+          if (out_g) {
+            dBc_dp += T_b * Ci.dlam_g_dp * dPhi_g;  dBc_dz += T_b * Ci.dlam_g_dz * dPhi_g;
+            dBw_dp += T_b * Ci.dlwg_dp   * dPhi_g;  dBw_dz += T_b * Ci.dlwg_dz   * dPhi_g;
+          }
+          if (out_a) {
+            dBc_dp += T_b * Ci.dlam_a_dp * dPhi_a;  dBc_dz += T_b * Ci.dlam_a_dz * dPhi_a;
+            dBw_dp += T_b * Ci.dlwa_dp   * dPhi_a;  dBw_dz += T_b * Ci.dlwa_dz   * dPhi_a;
+          }
+          const proteus_index_t eN_a   = eN * nDOF_test_element + a;
+          const proteus_index_t eN_a_a = eN_a * nDOF_trial_element + a;
+          globalJacobian.data()[csrRowIndeces_u_u[eN_a] + csrColumnOffsets_u_u[eN_a_a]] += -dBw_dp;
+          globalJacobian.data()[csrRowIndeces_w_n.data()[eN_a] + csrColumnOffsets_w_n.data()[eN_a_a]] += -dBw_dz;
+          if (!co2_set) {
+            globalJacobian.data()[csrRowIndeces_n_n.data()[eN_a] + csrColumnOffsets_n_n.data()[eN_a_a]] += -dBc_dz;
+            globalJacobian.data()[csrRowIndeces_n_w.data()[eN_a] + csrColumnOffsets_n_w.data()[eN_a_a]] += -dBc_dp;
+          }
+        }
+      }
+    }
   } //computeJacobian
 
  
@@ -2684,6 +3011,7 @@ inline void exteriorNumericalFlux2(const double &bc_flux, proteus_csr_index_t ro
     // per-phase two-point flux of both components (OPEN_TOP_BOUNDARY.md).  The
     // comp-1 advective-flux flags/values say what the CO2 row does on a face.
     const int twoPointBoundaryFlux = args.scalar<int>("twoPointBoundaryFlux");
+    const double twoPointLength    = args.scalar<double>("twoPointLength");   // T_b scaling
     proteus::pyarray<int>    &isAdvectiveFluxBoundary_n                  = args.array<int>("isAdvectiveFluxBoundary_n");
     proteus::pyarray<double> &ebqe_bc_advectiveFlux_n_ext                = args.array<double>("ebqe_bc_advectiveFlux_n_ext");
     proteus::pyarray<double> &boundary_flux_node                         = args.array<double>("boundary_flux_node");
@@ -4524,12 +4852,14 @@ inline void exteriorNumericalFlux2(const double &bc_flux, proteus_csr_index_t ro
     // per-phase two-point flux of BOTH components to the outside state, lumped
     // per face vertex and upwinded like the interior edge flux
     // (OPEN_TOP_BOUNDARY.md).  For face f (rock r of its element) and vertex i:
-    //   T_b = w_i 2 K_n / h_perp,  w_i = int_f N_i dS,  h_perp = nSpace |e| / |f|
-    //   dPhi_a = p_BC - p_i,  dPhi_g = p_BC - (p_i + p_c,i)   (no gravity: p_BC at
-    //   the node's elevation, no capillary pressure outside)
-    //   outflow (dPhi < 0): the node's closure of rock r; inflow: brine at z_BC
-    //   (TADR semantics of the comp-1 entries: getDBC_z = inflow composition;
-    //   'outFlow' without Dirichlet z: CO2-free inflow), never gas.
+    //   T_b = w_i 2 K_n / h_perp (x L/h_perp if two_point_length L > 0),  w_i = int_f N_i dS,  h_perp = nSpace |e| / |f|
+    //   dPhi_a = p_BC - p_i,  dPhi_g = (p_BC + p_c^E) - (p_i + p_c,i)   (no gravity:
+    //   p_BC at the node's elevation)
+    //   outflow (dPhi < 0): the node's closure of rock r; inflow: the exterior
+    //   state E = flash of (p_BC, z_BC) with the uniform closure of rock r, both
+    //   phases (TADR semantics of the comp-1 entries: getDBC_z = inflow
+    //   composition; 'outFlow' without Dirichlet z: z_BC = 0).  p_c^E = p_c,r(S_g^E)
+    //   if S_g^E > 0, else 0 (brine outside: k_rw^E = 1, k_rg^E = 0, no gas enters).
     //   B_w = T_b (lwg_up dPhi_g + lwa_up dPhi_a),  B_c = T_b (lam_g,up dPhi_g + lam_a,up dPhi_a)
     // A CO2 advective flux set on the face (advectiveFluxBoundaryConditions[1])
     // replaces B_c.  p_BC and z_BC at the vertices are the weighted averages of the
@@ -4629,7 +4959,8 @@ inline void exteriorNumericalFlux2(const double &bc_flux, proteus_csr_index_t ro
         for (int a = 0; a < nDOF_trial_element; a++) {
           if (w_a[a] <= 0.0) continue;                    // the vertex not on this face
           const proteus_index_t i = u_l2g_n.data()[eN * nDOF_trial_element + a];
-          const double T_b = w_a[a] * 2.0 * K_n / h_perp;
+          // two_point_length L > 0: T_b = w 2 K_n L / h_perp^2 (O(h^2) gap to the outside state)
+          const double T_b = w_a[a] * 2.0 * K_n / h_perp * (twoPointLength > 0.0 ? twoPointLength / h_perp : 1.0);
           int ki = 0;
           while (ki < node_rock_cnt[i] && node_rock_mat[i * MAX_NODE_ROCKS + ki] != mat_f) ki++;
           if (ki == node_rock_cnt[i])
@@ -4643,22 +4974,30 @@ inline void exteriorNumericalFlux2(const double &bc_flux, proteus_csr_index_t ro
           const double mwi  = bc_mask.data()[i];
           const double p_i  = u_dof.data()[i];
           const double p_bc = pbc_num[i] / pbc_den[i];
-          // inflowing brine: z_BC where z is Dirichlet, CO2-free otherwise
+          // Exterior state E (data): the flash of (p_BC, z_BC) with the uniform
+          // closure of the face's rock.  z_BC where z is Dirichlet, 0 (CO2-free
+          // brine) otherwise.  Undersaturated z_BC gives S_g^E = 0, so k_rw^E = 1,
+          // k_rg^E = 0 (no gas enters) and p_c^E = 0: brine outside.  z_BC above
+          // x_eq(p_BC) gives a two-phase outside (McWhorter inlet): gas enters
+          // with k_rg(S_g^E) and the outside gas pressure is p_BC + p_c,r(S_g^E).
           const double z_in = (zbc_den[i] > 0.0) ? zbc_num[i] / zbc_den[i] : 0.0;
-          const ::m_comp_co2::flash::FlashState f_in =
-              ::m_comp_co2::flash::flashPZ(fmax(p_bc, 1.0e2), z_in, T_C_member, m_NaCl_member, ::m_comp_co2::flash::EPS_Z, immiscible_member);
-          const double X_in = f_in.X;
-          // potentials and upwinding (one switch per phase for both components)
+          const double phi_f     = thetaR.data()[mat_f] + thetaSR.data()[mat_f];
+          const double Se_trap_f = 1.0 - S_gr.data()[mat_f] / (1.0 - thetaR.data()[mat_f] / phi_f);
+          const NodeClosure E = evaluateNodeClosure(
+              alpha.data()[mat_f], n.data()[mat_f], thetaR.data()[mat_f], thetaSR.data()[mat_f],
+              bc_Se_min.data()[mat_f], Se_trap_f, krn_end.data()[mat_f] / mu_n,
+              p_bc, z_in, false, 0.0, 0.0, 0.0,
+              false, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0);
+          const double pc_E = (E.S_g > 0.0) ? E.pc : 0.0;
+          // potentials and upwinding (one switch per phase for both components);
+          // inflow takes the exterior mobilities, which are data (no derivative)
           const double dPhi_a = p_bc - p_i;
-          const double dPhi_g = p_bc - (p_i + Ci.pc);
+          const double dPhi_g = (p_bc + pc_E) - (p_i + Ci.pc);
           const bool   out_a  = (dPhi_a < 0.0), out_g = (dPhi_g < 0.0);
-          const double lam_a_up = out_a ? Ci.lam_a : f_in.rho_a * X_in;
-          const double lwa_up   = out_a ? Ci.lwa   : f_in.rho_a * (1.0 - X_in);
-          // Gas only leaves (never enters).  No free-gas gate is needed: the flash
-          // gives S_g = 0 (k_rn = 0) in undersaturated brine, so the p_c(S_e = 1)
-          // jump against p_c = 0 outside moves no gas.
-          const double lam_g_up = out_g ? Ci.lam_g : 0.0;
-          const double lwg_up   = out_g ? Ci.lwg   : 0.0;
+          const double lam_a_up = out_a ? Ci.lam_a : E.lam_a;
+          const double lwa_up   = out_a ? Ci.lwa   : E.lwa;
+          const double lam_g_up = out_g ? Ci.lam_g : E.lam_g;
+          const double lwg_up   = out_g ? Ci.lwg   : E.lwg;
           const double B_c = T_b * (lam_g_up * dPhi_g + lam_a_up * dPhi_a);
           const double B_w = T_b * (lwg_up   * dPhi_g + lwa_up   * dPhi_a);
           // d/dp_i, d/dz_i (p_BC, z_BC, inflow state are data)
