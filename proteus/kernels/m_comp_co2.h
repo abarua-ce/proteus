@@ -214,6 +214,9 @@ public:
     double lam_a, dlam_a_dp, dlam_a_dz;   // CO2 in the aqueous phase
     double lwg, dlwg_dp, dlwg_dz;         // H2O in the gas phase
     double lwa, dlwa_dp, dlwa_dz;         // H2O in the aqueous phase
+    // Aqueous diffusion (Dm): nodal X and this rock's phi S_a rho_a.
+    double X, dX_dp, dX_dz;
+    double phiSa_rho_a, dphiSa_rho_a_dp, dphiSa_rho_a_dz;
   };
 
   inline NodeClosure evaluateNodeClosure(const double alpha, const double n_vg,
@@ -281,6 +284,18 @@ public:
     c.lwa     = f.rho_a*xw*kw;
     c.dlwa_dp = f.drho_a_dp*xw*kw + f.rho_a*dxw_dp*kw + f.rho_a*xw*kw_p;
     c.dlwa_dz = f.drho_a_dz*xw*kw + f.rho_a*dxw_dz*kw + f.rho_a*xw*kw_z;
+    // Aqueous diffusion: X from the nodal flash, S_a = 1 - S (this rock's S),
+    // floored at 0: the capped branch of the per-rock closure can give S > 1,
+    // and a negative phi S_a rho_a would be a negative diffusion weight.
+    c.X = f.X;  c.dX_dp = f.dX_dp;  c.dX_dz = f.dX_dz;
+    const double Sa = 1.0 - c.S_g;
+    if (Sa > 0.0) {
+      c.phiSa_rho_a     = phi * Sa * f.rho_a;
+      c.dphiSa_rho_a_dp = phi * (Sa * f.drho_a_dp - c.dS_g_dp * f.rho_a);
+      c.dphiSa_rho_a_dz = phi * (Sa * f.drho_a_dz - c.dS_g_dz * f.rho_a);
+    } else {
+      c.phiSa_rho_a = 0.0;  c.dphiSa_rho_a_dp = 0.0;  c.dphiSa_rho_a_dz = 0.0;
+    }
     return c;
   }
 
@@ -470,6 +485,8 @@ inline void exteriorNumericalFlux2(const double &bc_flux, proteus_csr_index_t ro
     proteus::pyarray<double> &S_gr                                       = args.array<double>("S_gr");
     proteus::pyarray<double> &bc_Se_min                                  = args.array<double>("bc_Se_min");
     double               mu_n                                       = args.scalar<double>("mu_n");
+    // Aqueous molecular diffusion coefficient [m^2/s] (Coefficients.Dm); 0 = off.
+    const double         Dm                                         = args.scalar<double>("Dm");
     double               useMetrics                                 = args.scalar<double>("useMetrics");
     double               alphaBDF                                   = args.scalar<double>("alphaBDF");
     int                  lag_shockCapturing                         = args.scalar<int>("lag_shockCapturing");
@@ -791,6 +808,15 @@ inline void exteriorNumericalFlux2(const double &bc_flux, proteus_csr_index_t ro
             ug -= (KNr0*KWs_eN0[ii]/mu_n) * gp_g;
           }
           F0[I] = fs0.rho_g*(1.0 - fs0.Y)*ug + fs0.rho_a*(1.0 - fs0.X)*ua;
+        }
+        // Aqueous molecular diffusion (Dm > 0): the H2O counter-flux of the CO2
+        // flux J = -phi S_a rho_a Dm grad X, i.e. F_0 += phi S_a rho_a Dm grad X,
+        // grad X = dX/dp grad p + dX/dz grad z.  No boundary term: no diffusive
+        // flux through any face, as on the STAB=2 path.
+        if (Dm > 0.0) {
+          const double D0 = phi0 * (1.0 - fs0.S_g) * fs0.rho_a * Dm;
+          for (int I = 0; I < nSpace; I++)
+            F0[I] += D0 * (fs0.dX_dp * grad_u[I] + fs0.dX_dz * grad_u_n[I]);
         }
         //
         //update element residual
@@ -1146,6 +1172,13 @@ inline void exteriorNumericalFlux2(const double &bc_flux, proteus_csr_index_t ro
             ug -= (KNr_a*KWs_eN[ii]/mu_n) * gp_g;
           }
           F1[I] = fs_n.rho_g*fs_n.Y*ug + fs_n.rho_a*fs_n.X*ua;
+        }
+        // Aqueous molecular diffusion (Dm > 0): F_1 += J = -phi S_a rho_a Dm grad X,
+        // grad X = dX/dp grad p + dX/dz grad z (the H2O row carries -J).
+        if (Dm > 0.0) {
+          const double D1 = phi_loc * S_a_qp * fs_n.rho_a * Dm;
+          for (int I = 0; I < nSpace; I++)
+            F1[I] -= D1 * (fs_n.dX_dp * grad_u_w[I] + fs_n.dX_dz * grad_u_n[I]);
         }
         // Dissolution is handled thermodynamically by the inline flash (aqueous
         // CO2 = rho_a*X advected in F_1); the old kinetic R_diss sink is removed.
@@ -1540,6 +1573,7 @@ inline void exteriorNumericalFlux2(const double &bc_flux, proteus_csr_index_t ro
     proteus::pyarray<double> &S_gr                      = args.array<double>("S_gr");
     proteus::pyarray<double> &bc_Se_min                 = args.array<double>("bc_Se_min");
     double               mu_n                      = args.scalar<double>("mu_n");
+    const double         Dm                        = args.scalar<double>("Dm");   // aqueous diffusion [m^2/s]
     double               useMetrics                = args.scalar<double>("useMetrics");
     double               alphaBDF                  = args.scalar<double>("alphaBDF");
     int                  lag_shockCapturing        = args.scalar<int>("lag_shockCapturing");
@@ -1761,6 +1795,23 @@ inline void exteriorNumericalFlux2(const double &bc_flux, proteus_csr_index_t ro
           ug0[I]=ugI; ua0[I]=uaI;
           dug0_dp[I]=dugp; dug0_dz[I]=dugz; dua0_dp[I]=duap; dua0_dz[I]=duaz;
         }
+        // Aqueous diffusion (Dm > 0): F_0 += Fd, Fd = D grad X, D = phi S_a rho_a Dm,
+        // grad X = X_p grad p + X_z grad z.  Value block (gradients fixed):
+        //   dFd/dp = D_p grad X + D (X_pp grad p + X_pz grad z)   (same in z with X_pz, X_zz);
+        // gradient block: dFd[I]/dgrad_p[J] = D X_p delta_IJ, dFd[I]/dgrad_z[J] = D X_z delta_IJ.
+        double dFd0_dp[nSpace], dFd0_dz[nSpace];
+        double D0 = 0.0;
+        for (int I = 0; I < nSpace; I++) { dFd0_dp[I] = 0.0; dFd0_dz[I] = 0.0; }
+        if (Dm > 0.0) {
+          D0 = phi_eN0 * Sa0 * fs0.rho_a * Dm;
+          const double D0_p = phi_eN0 * Dm * (Sa0 * fs0.drho_a_dp - fs0.dS_g_dp * fs0.rho_a);
+          const double D0_z = phi_eN0 * Dm * (Sa0 * fs0.drho_a_dz - fs0.dS_g_dz * fs0.rho_a);
+          for (int I = 0; I < nSpace; I++) {
+            const double gX = fs0.dX_dp * grad_u[I] + fs0.dX_dz * grad_u_n[I];
+            dFd0_dp[I] = D0_p * gX + D0 * (fs0.d2X_dp2  * grad_u[I] + fs0.d2X_dpdz * grad_u_n[I]);
+            dFd0_dz[I] = D0_z * gX + D0 * (fs0.d2X_dpdz * grad_u[I] + fs0.d2X_dz2  * grad_u_n[I]);
+          }
+        }
         // Assemble (0,0) [d/dp] and (0,1) [d/dz].
         //   dR^w_i/d(p_j) = alphaBDF*dm0/dp * N_j N_i dV
         //                 - [ (dF_0/dp)_val N_j + (dF_0/dgrad_p).gradN_j ].gradN_i dV
@@ -1770,13 +1821,20 @@ inline void exteriorNumericalFlux2(const double &bc_flux, proteus_csr_index_t ro
           double Sval_p = 0.0, Sval_z = 0.0;
           for (int I = 0; I < nSpace; I++) {
             const double gNiI = u_grad_trial[i_nSpace + I];
-            Sval_p += (dAg0_dp*ug0[I] + Ag0*dug0_dp[I] + dAa0_dp*ua0[I] + Aa0*dua0_dp[I]) * gNiI;
-            Sval_z += (dAg0_dz*ug0[I] + Ag0*dug0_dz[I] + dAa0_dz*ua0[I] + Aa0*dua0_dz[I]) * gNiI;
+            Sval_p += (dAg0_dp*ug0[I] + Ag0*dug0_dp[I] + dAa0_dp*ua0[I] + Aa0*dua0_dp[I] + dFd0_dp[I]) * gNiI;
+            Sval_z += (dAg0_dz*ug0[I] + Ag0*dug0_dz[I] + dAa0_dz*ua0[I] + Aa0*dua0_dz[I] + dFd0_dz[I]) * gNiI;
           }
           for (int j = 0; j < nDOF_trial_element; j++) {
             const int j_nSpace = j * nSpace;
             const double trial_j = u_trial_ref.data()[k * nDOF_trial_element + j];
             double Sgrad_p = 0.0, Sgrad_z = 0.0;
+            if (Dm > 0.0) {
+              double gNj_gNi = 0.0;
+              for (int I = 0; I < nSpace; I++)
+                gNj_gNi += u_grad_trial[j_nSpace + I] * u_grad_trial[i_nSpace + I];
+              Sgrad_p += D0 * fs0.dX_dp * gNj_gNi;
+              Sgrad_z += D0 * fs0.dX_dz * gNj_gNi;
+            }
             for (int I = 0; I < nSpace; I++) {
               const double gNiI = u_grad_trial[i_nSpace + I];
               for (proteus_csr_index_t ii = a_rowptr.data()[I]; ii < a_rowptr.data()[I + 1]; ii++) {
@@ -2172,19 +2230,41 @@ inline void exteriorNumericalFlux2(const double &bc_flux, proteus_csr_index_t ro
         // Flux Jacobian (chain rule through the flash):
         //   dR^c_i/d(z_j) = -[ (dF_1/dz)_val * N_j + (dF_1/dgrad_z) . gradN_j ] . gradN_i dV  -> (1,1)
         //   dR^c_i/d(p_j) = -[ (dF_1/dp)_val * N_j + (dF_1/dgrad_p) . gradN_j ] . gradN_i dV  -> (1,0)
+        // Aqueous diffusion (Dm > 0): F_1 -= D grad X, D = phi S_a rho_a Dm -- the
+        // negative of the H2O block's terms (see the comp-0 Jacobian).
+        double dFd1_dp[nSpace], dFd1_dz[nSpace];
+        double D1 = 0.0;
+        for (int I = 0; I < nSpace; I++) { dFd1_dp[I] = 0.0; dFd1_dz[I] = 0.0; }
+        if (Dm > 0.0) {
+          D1 = phi_eN * Sa_j * fs_j.rho_a * Dm;
+          const double D1_p = phi_eN * Dm * (Sa_j * fs_j.drho_a_dp - fs_j.dS_g_dp * fs_j.rho_a);
+          const double D1_z = phi_eN * Dm * (Sa_j * fs_j.drho_a_dz - fs_j.dS_g_dz * fs_j.rho_a);
+          for (int I = 0; I < nSpace; I++) {
+            const double gX = fs_j.dX_dp * grad_u_w[I] + fs_j.dX_dz * grad_u_n[I];
+            dFd1_dp[I] = -(D1_p * gX + D1 * (fs_j.d2X_dp2  * grad_u_w[I] + fs_j.d2X_dpdz * grad_u_n[I]));
+            dFd1_dz[I] = -(D1_z * gX + D1 * (fs_j.d2X_dpdz * grad_u_w[I] + fs_j.d2X_dz2  * grad_u_n[I]));
+          }
+        }
         for (int i = 0; i < nDOF_test_element; i++) {
           const double test_i = u_test_ref.data()[k * nDOF_test_element + i];
           // value-block scalars: sum_I (dF_1/dval) * gradN_i[I]   (val = p, z)
           double Sval_p = 0.0, Sval_z = 0.0;
           for (int I = 0; I < nSpace; I++) {
             const double gNiI = u_grad_trial_qp[i * nSpace + I];
-            Sval_p += (dAg_dp*ug[I] + Ag*dug_dp[I] + dAa_dp*ua[I] + Aa*dua_dp[I]) * gNiI;
-            Sval_z += (dAg_dz*ug[I] + Ag*dug_dz[I] + dAa_dz*ua[I] + Aa*dua_dz[I]) * gNiI;
+            Sval_p += (dAg_dp*ug[I] + Ag*dug_dp[I] + dAa_dp*ua[I] + Aa*dua_dp[I] + dFd1_dp[I]) * gNiI;
+            Sval_z += (dAg_dz*ug[I] + Ag*dug_dz[I] + dAa_dz*ua[I] + Aa*dua_dz[I] + dFd1_dz[I]) * gNiI;
           }
           for (int j = 0; j < nDOF_trial_element; j++) {
             const double trial_j = u_trial_ref.data()[k * nDOF_trial_element + j];
             // gradient-block scalars: sum_{I,ii} (dF_1[I]/dgrad_var[J]) gradN_j[J] gradN_i[I]
             double Sgrad_p = 0.0, Sgrad_z = 0.0;
+            if (Dm > 0.0) {
+              double gNj_gNi = 0.0;
+              for (int I = 0; I < nSpace; I++)
+                gNj_gNi += u_grad_trial_qp[j * nSpace + I] * u_grad_trial_qp[i * nSpace + I];
+              Sgrad_p -= D1 * fs_j.dX_dp * gNj_gNi;
+              Sgrad_z -= D1 * fs_j.dX_dz * gNj_gNi;
+            }
             for (int I = 0; I < nSpace; I++) {
               const double gNiI = u_grad_trial_qp[i * nSpace + I];
               for (proteus_csr_index_t ii = a_rowptr.data()[I]; ii < a_rowptr.data()[I + 1]; ii++) {
@@ -2604,35 +2684,38 @@ inline void exteriorNumericalFlux2(const double &bc_flux, proteus_csr_index_t ro
   //           corrected), mLow_n / mLow overwritten with the corrected masses, and
   //           fct_stats over the owned nodes = [nodes corrected, max |dz|, max |dp|,
   //           max bound excess of z].
+  // The upper bound of a brine node is capped at X_eq(p_i) - eps, the edge of the
+  // flash band, so the correction cannot create gas (a two-phase neighbour j brings
+  // b_j = X_j ~ X_eq(p_j), which exceeds X_eq(p_i) where p_j > p_i).
+  //
+  // pass 0 -- bounds of the monolithic convex limiter (FCT_TYPE='monolithic', MCL;
+  // co2brine_model.tex Sec. "Monolithic correction"), at the current Newton iterate,
+  // before the residual (Python ghost-scatters them):
+  //   X^max_i = min( max(z^n_i, X_k : k in N(i) u {i}),  X_eq(p_i) - eps ),
+  //   X^min_i = max( min(z^n_i, X_k : k in N(i) u {i}),  0 ).
   // ============================================================================
   void FCTStep(arguments_dict &args)
   {
     const int pass      = args.scalar<int>("pass");
     const int numDOFs_n = args.scalar<int>("numDOFs_n");
-    const int nOwned    = args.scalar<int>("nNodes_owned");
     immiscible_member   = (args.scalar<int>("immiscible") != 0);
     T_C_member          = args.scalar<double>("T_C");
-    proteus::pyarray<double> &ML_n     = args.array<double>("ML_n");
-    proteus::pyarray<double> &mLow_n   = args.array<double>("mLow_n");
-    proteus::pyarray<double> &mLow     = args.array<double>("mLow");
     proteus::pyarray<double> &u_dof    = args.array<double>("u_dof");     // p^L
     proteus::pyarray<double> &u_dof_n  = args.array<double>("u_dof_n");   // z^L
     proteus::pyarray<double> &bc_mask  = args.array<double>("bc_mask");
-    proteus::pyarray<double> &dt_times_fH_minus_fL_n = args.array<double>("dt_times_fH_minus_fL_n");
-    proteus::pyarray<double> &Rpos_n   = args.array<double>("Rpos_n");
-    proteus::pyarray<double> &Rneg_n   = args.array<double>("Rneg_n");
     proteus::pyarray<proteus_csr_index_t> &rowptr = args.array<proteus_csr_index_t>("csrRowIndeces_n_DofLoops");
     proteus::pyarray<proteus_csr_index_t> &colind = args.array<proteus_csr_index_t>("csrColumnOffsets_n_DofLoops");
 
-    // Nodal brine flag and bound variable, from the same flash as the residual's.
+    // Nodal brine flag, bound variable and cap, from the same flash as the residual's.
     std::vector<char>   aq(numDOFs_n, 0);
-    std::vector<double> b(numDOFs_n, 0.0);
+    std::vector<double> b(numDOFs_n, 0.0), cap(numDOFs_n, 0.0);
     for (int i = 0; i < numDOFs_n; i++) {
       const ::m_comp_co2::flash::FlashState f =
           ::m_comp_co2::flash::flashPZ(fmax(u_dof.data()[i], 1.0e2), u_dof_n.data()[i], T_C_member,
                                        m_NaCl_member, ::m_comp_co2::flash::EPS_Z, immiscible_member);
-      aq[i] = (f.phase == 0 && bc_mask.data()[i] > 0.0) ? 1 : 0;
-      b[i]  = aq[i] ? u_dof_n.data()[i] : f.X;
+      aq[i]  = (f.phase == 0 && bc_mask.data()[i] > 0.0) ? 1 : 0;
+      b[i]   = aq[i] ? u_dof_n.data()[i] : f.X;
+      cap[i] = f.Xeq - ::m_comp_co2::flash::EPS_Z;
     }
     auto bounds = [&](int i, double &bmin, double &bmax) {
       bmin = b[i];  bmax = b[i];
@@ -2640,7 +2723,36 @@ inline void exteriorNumericalFlux2(const double &bc_flux, proteus_csr_index_t ro
         const proteus_csr_index_t j = colind.data()[off];
         bmin = fmin(bmin, b[j]);  bmax = fmax(bmax, b[j]);
       }
+      if (aq[i]) bmax = fmax(b[i], fmin(bmax, cap[i]));
+      // Floor at 0 (as pass 0): a neighbour Newton left at z_j < 0 must not let
+      // the correction pull node i negative.  min with b[i] keeps bmin <= b_i,
+      // so a node already below 0 is not pushed (Zalesak needs b_i in the bounds).
+      bmin = fmin(b[i], fmax(bmin, 0.0));
     };
+
+    if (pass == 0) {
+      proteus::pyarray<double> &u_dof_n_old = args.array<double>("u_dof_n_old");   // z^n
+      proteus::pyarray<double> &fct_bmin    = args.array<double>("fct_bmin");
+      proteus::pyarray<double> &fct_bmax    = args.array<double>("fct_bmax");
+      for (int i = 0; i < numDOFs_n; i++) {
+        double bmin = u_dof_n_old.data()[i], bmax = u_dof_n_old.data()[i];
+        for (proteus_csr_index_t off = rowptr.data()[i]; off < rowptr.data()[i + 1]; off++) {
+          const proteus_csr_index_t j = colind.data()[off];
+          bmin = fmin(bmin, b[j]);  bmax = fmax(bmax, b[j]);
+        }
+        fct_bmin.data()[i] = fmax(bmin, 0.0);
+        fct_bmax.data()[i] = fmin(bmax, cap[i]);
+      }
+      return;
+    }
+
+    const int nOwned    = args.scalar<int>("nNodes_owned");
+    proteus::pyarray<double> &ML_n     = args.array<double>("ML_n");
+    proteus::pyarray<double> &mLow_n   = args.array<double>("mLow_n");
+    proteus::pyarray<double> &mLow     = args.array<double>("mLow");
+    proteus::pyarray<double> &dt_times_fH_minus_fL_n = args.array<double>("dt_times_fH_minus_fL_n");
+    proteus::pyarray<double> &Rpos_n   = args.array<double>("Rpos_n");
+    proteus::pyarray<double> &Rneg_n   = args.array<double>("Rneg_n");
 
     if (pass == 1) {
       proteus::pyarray<double> &fct_bmin = args.array<double>("fct_bmin");
@@ -2925,6 +3037,11 @@ inline void exteriorNumericalFlux2(const double &bc_flux, proteus_csr_index_t ro
     proteus::pyarray<double> &S_gr                                       = args.array<double>("S_gr");
     proteus::pyarray<double> &bc_Se_min                                  = args.array<double>("bc_Se_min");
     double               mu_n                                       = args.scalar<double>("mu_n");
+    // Aqueous molecular diffusion coefficient [m^2/s] (Coefficients.Dm); 0 = off.
+    const double         Dm                                         = args.scalar<double>("Dm");
+    // Face coefficient of the edge diffusion (Coefficients.Dm_mean): true = water-
+    // upwind (default), false = arithmetic mean (comparison only; breaks z <= 1).
+    const bool           Dm_upwind                                  = (args.scalar<int>("Dm_upwind") != 0);
     double               useMetrics                                 = args.scalar<double>("useMetrics");
     double               alphaBDF                                   = args.scalar<double>("alphaBDF");
     int                  lag_shockCapturing                         = args.scalar<int>("lag_shockCapturing");
@@ -3506,6 +3623,15 @@ inline void exteriorNumericalFlux2(const double &bc_flux, proteus_csr_index_t ro
     // flash phase 0, i.e. X = z exactly, and a free H2O row).
     std::vector<double> fct_X(numDOFs_n, 0.0), fct_dX_dp(numDOFs_n, 0.0), fct_dX_dz(numDOFs_n, 0.0);
     std::vector<char>   fct_aq(numDOFs_n, 0);
+    // Monolithic convex limiting (fct_mcl = 1, FCT_TYPE='monolithic'): smooth gate
+    // w_i of the correction, 1 for z_i <= X_eq - 2 eps, 0 for z_i >= X_eq - eps
+    // (inside the gate X_i = z_i exactly), smoothstep between, so the residual stays
+    // continuous when a node leaves single-phase brine; 0 at a strong-Dirichlet p node.
+    // fct_bmin / fct_bmax: the limiter's bounds (FCTStep pass 0, ghost-scattered).
+    const int fct_mcl = args.scalar<int>("fct_mcl");
+    proteus::pyarray<double> &fct_bmin = args.array<double>("fct_bmin");
+    proteus::pyarray<double> &fct_bmax = args.array<double>("fct_bmax");
+    std::vector<double> mcl_w(numDOFs_n, 0.0), mcl_dw_dp(numDOFs_n, 0.0), mcl_dw_dz(numDOFs_n, 0.0);
     for (proteus_index_t eN = 0; eN < nElements_global; eN++) {
       const int    mat_eN_proj = elementMaterialTypes.data()[eN];
       const double phi_eN      = thetaR.data()[mat_eN_proj] + thetaSR.data()[mat_eN_proj];
@@ -3549,6 +3675,18 @@ inline void exteriorNumericalFlux2(const double &bc_flux, proteus_csr_index_t ro
         fct_dX_dp[i] = fs_i.dX_dp;
         fct_dX_dz[i] = fs_i.dX_dz;
         fct_aq[i] = (fs_i.phase == 0 && bc_mask.data()[i] > 0.0) ? 1 : 0;
+        if (fct_mcl && bc_mask.data()[i] > 0.0) {
+          const double eps = ::m_comp_co2::flash::EPS_Z;
+          const double t   = (u_dof_n.data()[i] - fs_i.Xeq + 2.0 * eps) / eps;   // 0 at X_eq - 2 eps, 1 at X_eq - eps
+          if (t <= 0.0) {
+            mcl_w[i] = 1.0;
+          } else if (t < 1.0) {
+            const double dw_dz = -6.0 * t * (1.0 - t) / eps;
+            mcl_w[i]     = 1.0 - t * t * (3.0 - 2.0 * t);
+            mcl_dw_dz[i] = dw_dz;
+            mcl_dw_dp[i] = -dw_dz * fs_i.dXeq_dp;
+          }
+        }
         rho_n_phi_dof[i]     = phi_i * N_dof[i];
         rho_n_phi_dof_old[i] = phi_i * N_old_dof[i];
         dphiN_dz_dof[i]      = phi_i * dN_dz_dof[i];
@@ -4286,24 +4424,12 @@ inline void exteriorNumericalFlux2(const double &bc_flux, proteus_csr_index_t ro
     if (have_gas_budget)
       for (int s = 0; s < 6 * numDOFs_n; ++s) gas_budget_node.data()[s] = 0.0;
 
-    std::vector<double> psi_n(numDOFs_n, 1.0);
-    if (STABILIZATION_TYPE == STABILIZATION::EV_Stab) {
-      for (int i_n = 0; i_n < numDOFs_n; i_n++) {
-        const double zi = u_dof_n_old.data()[i_n];
-        double num = 0.0, den = 0.0;
-        for (proteus_csr_index_t offset = csrRowIndeces_n_DofLoops.data()[i_n];
-             offset < csrRowIndeces_n_DofLoops.data()[i_n + 1]; offset++) {
-          const proteus_csr_index_t j_n = csrColumnOffsets_n_DofLoops.data()[offset];
-          if (j_n == i_n) continue;
-          const double d = zi - u_dof_n_old.data()[j_n];
-          num += d;
-          den += fabs(d);
-        }
-        const double alpha_i = fabs(num) / (den + 1.0e-15);
-        psi_n[i_n] = (POWER_SMOOTHNESS_INDICATOR == 0)
-                   ? 1.0 : std::pow(alpha_i, POWER_SMOOTHNESS_INDICATOR);
-      }
-    }
+    // z smoothness indicator psi_n = alpha^2 at z^n for the cE z graph viscosity
+    // below (STAB 1 and 2), computed by m_comp_co2.py (LevelModel.getResidual) and
+    // ghost-synced there: a ghost node's local stencil is incomplete, and both
+    // ranks of a partition edge must use the same max(psi_i, psi_j) or the
+    // viscous CO2 flux does not cancel.  1.0 when cE = 0 or STAB 0.
+    proteus::pyarray<double> &psi_n = args.array<double>("psi_n");
     std::vector<int> node_iface(numDOFs_n, 0);
     {
       std::vector<int> node_mat0(numDOFs_n, -1);
@@ -4460,6 +4586,11 @@ inline void exteriorNumericalFlux2(const double &bc_flux, proteus_csr_index_t ro
     const int MAX_NODE_ROCKS = 16;
     std::vector<int>    edge_rock(static_cast<size_t>(NNZ_n) * MAX_EDGE_ROCKS, -1);
     std::vector<double> edge_tau(static_cast<size_t>(NNZ_n) * MAX_EDGE_ROCKS, 0.0);
+    // Geometric transmissibility for the aqueous diffusion (Dm > 0), per rock slot
+    // like edge_tau: G^r_ij = max(0, -sum over rock r's elements of
+    // int grad N_j . grad N_i dV) -- the stiffness without K/mu_w.
+    const bool diffusion = (Dm > 0.0);
+    std::vector<double> edge_G(diffusion ? static_cast<size_t>(NNZ_n) * MAX_EDGE_ROCKS : 0, 0.0);
     std::vector<int>    node_rock_mat(static_cast<size_t>(numDOFs_n) * MAX_NODE_ROCKS, -1);
     std::vector<int>    node_rock_cnt(numDOFs_n, 0);
 
@@ -4472,12 +4603,16 @@ inline void exteriorNumericalFlux2(const double &bc_flux, proteus_csr_index_t ro
       //   T^e_ij = int K . grad N_j . grad N_i dV
       // (no density, mobility or p_c: those enter at the edge in the DOF-graph loop).
       double elementTransport_n[nDOF_test_element][nDOF_trial_element];
+      // elementStiffness_n: int grad N_j . grad N_i dV (no K), for edge_G.
+      double elementStiffness_n[nDOF_test_element][nDOF_trial_element];
       const proteus_index_t eN_nDOF_trial_element = eN * nDOF_trial_element;
       for (int i = 0; i < nDOF_test_element; i++) {
         elementResidual_n[i] = 0.0;
         elementMass_n[i]     = 0.0;
-        for (int j = 0; j < nDOF_trial_element; j++)
+        for (int j = 0; j < nDOF_trial_element; j++) {
           elementTransport_n[i][j] = 0.0;
+          elementStiffness_n[i][j] = 0.0;
+        }
       }
       for (int k = 0; k < nQuadraturePoints_element; k++) {
         double jac[nSpace * nSpace], jacDet, jacInv[nSpace * nSpace], x_q, y_q, z_q;
@@ -4502,15 +4637,17 @@ inline void exteriorNumericalFlux2(const double &bc_flux, proteus_csr_index_t ro
           const double test_i = u_test_ref.data()[k * nDOF_test_element + i];
           elementMass_n[i] += test_i * dV;
           for (int j = 0; j < nDOF_trial_element; j++) {
-            double K_trial_ij = 0.0;
+            double K_trial_ij = 0.0, G_trial_ij = 0.0;
             for (int I = 0; I < nSpace; I++) {
               const double grad_Ni_I = u_grad_trial_qp[i * nSpace + I];
+              G_trial_ij += u_grad_trial_qp[j * nSpace + I] * grad_Ni_I;
               for (proteus_csr_index_t ii = a_rowptr.data()[I]; ii < a_rowptr.data()[I + 1]; ii++) {
                 const proteus_csr_index_t J = a_colind.data()[ii];
                 K_trial_ij += KWs_eN[ii] * u_grad_trial_qp[j * nSpace + J] * grad_Ni_I;
               }
             }
             elementTransport_n[i][j] += K_trial_ij * dV;
+            elementStiffness_n[i][j] += G_trial_ij * dV;
           }
         }
       } // end QP loop
@@ -4556,7 +4693,8 @@ inline void exteriorNumericalFlux2(const double &bc_flux, proteus_csr_index_t ro
         for (int j = 0; j < nDOF_trial_element; j++) {
           if (i == j) continue;
           const double tau_e = -elementTransport_n[i][j];   // signed; clipped after the loop
-          if (tau_e == 0.0) continue;
+          const double G_e   = diffusion ? -elementStiffness_n[i][j] : 0.0;
+          if (tau_e == 0.0 && G_e == 0.0) continue;
           const proteus_index_t zj = u_l2g_n.data()[eN_nDOF_trial_element + j];
           const proteus_csr_index_t off = comp1_offset(zi, zj);
           if (off < 0)
@@ -4568,6 +4706,7 @@ inline void exteriorNumericalFlux2(const double &bc_flux, proteus_csr_index_t ro
             throw std::runtime_error("m_comp_co2: more rocks on an edge than MAX_EDGE_ROCKS");
           edge_rock[off * MAX_EDGE_ROCKS + s] = mat_eN;
           edge_tau[off * MAX_EDGE_ROCKS + s] += tau_e;
+          if (diffusion) edge_G[off * MAX_EDGE_ROCKS + s] += G_e;
         }
       }
 
@@ -4581,6 +4720,7 @@ inline void exteriorNumericalFlux2(const double &bc_flux, proteus_csr_index_t ro
     } // element loop
     // Clip the summed per-rock transmissibilities (a slot left at 0 carries no flux).
     for (size_t s = 0; s < edge_tau.size(); ++s) edge_tau[s] = fmax(0.0, edge_tau[s]);
+    for (size_t s = 0; s < edge_G.size(); ++s)   edge_G[s]   = fmax(0.0, edge_G[s]);
 
     // ============================================================================
     // Nodal closure pass: evaluateNodeClosure once per (node, incident rock),
@@ -4777,24 +4917,82 @@ inline void exteriorNumericalFlux2(const double &bc_flux, proteus_csr_index_t ro
             globalJacobian.data()[csrFull_w_n_DofLoops.data()[off_ii]] += mwi * (-dFw_dzi);
             globalJacobian.data()[csrFull_w_n_DofLoops.data()[off]]    += mwi * (-dFw_dzj);
           }
+          // ===== Aqueous molecular diffusion (Dm > 0): CO2 into i, H2O out of i. =====
+          //   F^D = G^r_ij Dbar (X_j - X_i),  D = phi_r S_a rho_a >= 0
+          // (this rock's S_a at a multi-rock node, nodal X).  Dbar is WATER-UPWIND
+          // by default (Coefficients.Dm_mean; 'arithmetic' = (D_i+D_j)/2 for comparison):
+          // Dm D of the node with the smaller X, which water diffuses out of.  So no
+          // water leaves a node without brine (z <= 1 for any dt), and at a
+          // dissolving gas-brine contact Dbar is the brine side's D.  The choice is
+          // symmetric in (i, j), so F^D_ji = -F^D_ij; F^D is continuous at the
+          // switch X_i = X_j, where it vanishes.  Theta-weighted like the Darcy flux,
+          // the old term with the old upwind node.
+          if (diffusion) {
+            const double G = edge_G[off * MAX_EDGE_ROCKS + s];
+            if (G > 0.0) {
+              // theta_i = weight of node i in Dbar = Dm (theta_i D_i + theta_j D_j):
+              // water-upwind 1/0, arithmetic 1/2 (Coefficients.Dm_mean).
+              const bool   wup_i    = (Ci.X < Cj.X);
+              const double th_i     = Dm_upwind ? (wup_i ? 1.0 : 0.0) : 0.5;
+              const double th_i_old = Dm_upwind ? ((Oi.X < Oj.X) ? 1.0 : 0.0) : 0.5;
+              const double Dbar     = Dm * (th_i     * Ci.phiSa_rho_a + (1.0 - th_i)     * Cj.phiSa_rho_a);
+              const double Dbar_old = Dm * (th_i_old * Oi.phiSa_rho_a + (1.0 - th_i_old) * Oj.phiSa_rho_a);
+              const double dX       = Cj.X - Ci.X;
+              const double FD = Theta         * G * Dbar     * dX
+                              + (1.0 - Theta) * G * Dbar_old * (Oj.X - Oi.X);
+              R_n_i -= FD;
+              R_w_i += FD;
+              if (have_gas_budget)
+                gas_budget_node.data()[1 * numDOFs_n + i] -= FD;
+              const double TG = Theta * G;
+              const double wi = Dm * th_i, wj = Dm * (1.0 - th_i);
+              const double dFD_dpi = TG * (wi * Ci.dphiSa_rho_a_dp * dX - Dbar * Ci.dX_dp);
+              const double dFD_dzi = TG * (wi * Ci.dphiSa_rho_a_dz * dX - Dbar * Ci.dX_dz);
+              const double dFD_dpj = TG * (wj * Cj.dphiSa_rho_a_dp * dX + Dbar * Cj.dX_dp);
+              const double dFD_dzj = TG * (wj * Cj.dphiSa_rho_a_dz * dX + Dbar * Cj.dX_dz);
+              // CO2 row: -F^D;  H2O row: +F^D (Dirichlet-masked)
+              globalJacobian.data()[csrFull_n_w_DofLoops.data()[off_ii]] -= dFD_dpi;
+              globalJacobian.data()[csrFull_n_n_DofLoops.data()[off_ii]] -= dFD_dzi;
+              globalJacobian.data()[csrFull_n_w_DofLoops.data()[off]]    -= dFD_dpj;
+              globalJacobian.data()[csrFull_n_n_DofLoops.data()[off]]    -= dFD_dzj;
+              globalJacobian.data()[csrFull_w_w_DofLoops.data()[off_ii]] += mwi * dFD_dpi;
+              globalJacobian.data()[csrFull_w_n_DofLoops.data()[off_ii]] += mwi * dFD_dzi;
+              globalJacobian.data()[csrFull_w_w_DofLoops.data()[off]]    += mwi * dFD_dpj;
+              globalJacobian.data()[csrFull_w_n_DofLoops.data()[off]]    += mwi * dFD_dzj;
+            }
+          }
           // Lagged, phase-split graph viscosity on z (cE > 0 only; old-time
           // coefficients, so constant in Newton and its +d/-d Jacobian is exact;
-          // antisymmetric, so CO2 is conserved; CO2 row only).  FCT requires cE = 0.
+          // antisymmetric, so CO2 and H2O are conserved).  FCT requires cE = 0.
+          // Equal and opposite on the H2O row (like the Dm flux): the total moles
+          // see no viscosity, so the composition update gets dEV (z_j - z_i), a
+          // w (c - z_i) term with c = z_j in [0, 1].  On the CO2 row alone it was
+          // dEV (1 - z_i)(z_j - z_i), which at z_i > 1 pushes z_i further up
+          // (z <= 1 lost when dt dEV > M_i^n; dEV > 0 at gas-only nodes).
+          // Advective part only: |dlam/dz| |dPhi| carries the edge potential
+          // difference, so it is O(h) and the viscosity is consistent.  The
+          // capillary term |lam_g| |dpc/dz| was removed: it has no difference factor,
+          // so it added an O(1) copy of the capillary diffusion (no convergence in
+          // the Cappanera-Riviere MMS); capillarity is already a physical diffusion.
           if (cE > 0.0) {
-            const double si_g = std::fabs(Oi.dlam_g_dz)*std::fabs(dPhi_g_old)
-                              + std::fabs(Oi.lam_g)*std::fabs(Oi.dpc_dz);
+            const double si_g = std::fabs(Oi.dlam_g_dz)*std::fabs(dPhi_g_old);
             const double si_a = std::fabs(Oi.dlam_a_dz)*std::fabs(dPhi_a_old);
-            const double sj_g = std::fabs(Oj.dlam_g_dz)*std::fabs(dPhi_g_old)
-                              + std::fabs(Oj.lam_g)*std::fabs(Oj.dpc_dz);
+            const double sj_g = std::fabs(Oj.dlam_g_dz)*std::fabs(dPhi_g_old);
             const double sj_a = std::fabs(Oj.dlam_a_dz)*std::fabs(dPhi_a_old);
-            const double psi_edge = fmax(psi_n[i], psi_n[j]);
+            const double psi_edge = fmax(psi_n.data()[i], psi_n.data()[j]);
             const double dEV = tau * ( cE*psi_edge*fmax(si_g,sj_g)
                                      + cE*psi_edge*fmax(si_a,sj_a) );
             if (dEV > 0.0) {
               const double Fv = dEV*(u_dof_n.data()[j] - u_dof_n.data()[i]);
               R_n_i -= Fv;
+              R_w_i += Fv;
+              if (have_gas_budget)
+                gas_budget_node.data()[1 * numDOFs_n + i] -= Fv;
+              // CO2 row: -Fv;  H2O row: +Fv (Dirichlet-masked)
               globalJacobian.data()[csrFull_n_n_DofLoops.data()[off_ii]] += dEV;
               globalJacobian.data()[csrFull_n_n_DofLoops.data()[off]]    -= dEV;
+              globalJacobian.data()[csrFull_w_n_DofLoops.data()[off_ii]] -= mwi * dEV;
+              globalJacobian.data()[csrFull_w_n_DofLoops.data()[off]]    += mwi * dEV;
             }
           }
           // FCT (FCT_COMPOSITION.md): antidiffusive aqueous-composition flux into i,
@@ -4838,6 +5036,75 @@ inline void exteriorNumericalFlux2(const double &bc_flux, proteus_csr_index_t ro
             globalJacobian.data()[csrFull_w_w_DofLoops.data()[off]]    += mwi * dF_pj;
             globalJacobian.data()[csrFull_w_n_DofLoops.data()[off_ii]] += mwi * dF_zi;
             globalJacobian.data()[csrFull_w_n_DofLoops.data()[off]]    += mwi * dF_zj;
+          }
+          // Monolithic convex limiting (Kuzmin 2020) of the aqueous-composition flux,
+          // in the residual.  With 2d = |Q| (Q = tau Lam_up dPhi_a into i) the raw
+          // flux is f = Q (Xbar - X_up) = |Q|/2 (X_i - X_j), and the limited bar
+          // states X_up + f*/|Q| (at i) and X_up - f*/|Q| (at j) stay in
+          // [X^min, X^max] of their node:
+          //   f >= 0: f* = min(f, [|Q|(X^max_i - X_up)]+, [|Q|(X_up - X^min_j)]+),
+          //   f <  0: f* = max(f, [|Q|(X^min_i - X_up)]-, [|Q|(X_up - X^max_j)]-),
+          // which is antisymmetric (both ends see the same Q, X_up and bounds).
+          // F = w_i w_j f* (smooth gate) is added to CO2 and taken from H2O.
+          // Jacobian: the active branch, bounds frozen.
+          if (fct_mcl && mcl_w[i] > 0.0 && mcl_w[j] > 0.0) {
+            const double Lam_up = up_i_a ? (Ci.lam_a + Ci.lwa) : (Cj.lam_a + Cj.lwa);
+            const double Q_a    = tau * Lam_up * dPhi_a;
+            const double aQ     = std::fabs(Q_a), sQ = (Q_a >= 0.0) ? 1.0 : -1.0;
+            const double X_up   = up_i_a ? fct_X[i] : fct_X[j];
+            const double f      = 0.5 * aQ * (fct_X[i] - fct_X[j]);
+            // branch: 0 = raw flux, 1 = bound of i (b_i), 2 = bound of j (b_j), 3 = zero
+            double fs, b_i, b_j;
+            int    br;
+            if (f >= 0.0) {
+              b_i = fct_bmax.data()[i];  b_j = fct_bmin.data()[j];
+              const double gi = aQ * (b_i - X_up), gj = aQ * (X_up - b_j);
+              fs = f; br = 0;
+              if (gi < fs) { fs = gi; br = 1; }
+              if (gj < fs) { fs = gj; br = 2; }
+              if (fs <= 0.0) { fs = 0.0; br = 3; }
+            } else {
+              b_i = fct_bmin.data()[i];  b_j = fct_bmax.data()[j];
+              const double gi = aQ * (b_i - X_up), gj = aQ * (X_up - b_j);
+              fs = f; br = 0;
+              if (gi > fs) { fs = gi; br = 1; }
+              if (gj > fs) { fs = gj; br = 2; }
+              if (fs >= 0.0) { fs = 0.0; br = 3; }
+            }
+            const double w  = mcl_w[i] * mcl_w[j];
+            const double Fm = w * fs;
+            R_n_i -= Fm;
+            R_w_i += Fm;
+            if (have_gas_budget)
+              gas_budget_node.data()[1 * numDOFs_n + i] -= Fm;
+            // derivatives w.r.t. (p_i, z_i, p_j, z_j)
+            double dQ[4] = {tau * Lam_up * ddPhia_dpi, tau * Lam_up * ddPhia_dzi,
+                            tau * Lam_up * ddPhia_dpj, tau * Lam_up * ddPhia_dzj};
+            if (up_i_a) { dQ[0] += tau * (Ci.dlam_a_dp + Ci.dlwa_dp) * dPhi_a;  dQ[1] += tau * (Ci.dlam_a_dz + Ci.dlwa_dz) * dPhi_a; }
+            else        { dQ[2] += tau * (Cj.dlam_a_dp + Cj.dlwa_dp) * dPhi_a;  dQ[3] += tau * (Cj.dlam_a_dz + Cj.dlwa_dz) * dPhi_a; }
+            const double dXi[4] = {fct_dX_dp[i], fct_dX_dz[i], 0.0, 0.0};
+            const double dXj[4] = {0.0, 0.0, fct_dX_dp[j], fct_dX_dz[j]};
+            const double dw[4]  = {mcl_dw_dp[i] * mcl_w[j], mcl_dw_dz[i] * mcl_w[j],
+                                   mcl_w[i] * mcl_dw_dp[j], mcl_w[i] * mcl_dw_dz[j]};
+            double dFm[4];
+            for (int c = 0; c < 4; c++) {
+              const double daQ  = sQ * dQ[c];
+              const double dXup = up_i_a ? dXi[c] : dXj[c];
+              double dfs = 0.0;
+              if (br == 0)      dfs = 0.5 * daQ * (fct_X[i] - fct_X[j]) + 0.5 * aQ * (dXi[c] - dXj[c]);
+              else if (br == 1) dfs = daQ * (b_i - X_up) - aQ * dXup;
+              else if (br == 2) dfs = daQ * (X_up - b_j) + aQ * dXup;
+              dFm[c] = w * dfs + fs * dw[c];
+            }
+            // CO2 row: -F;  H2O row: +F (Dirichlet-masked)
+            globalJacobian.data()[csrFull_n_w_DofLoops.data()[off_ii]] -= dFm[0];
+            globalJacobian.data()[csrFull_n_n_DofLoops.data()[off_ii]] -= dFm[1];
+            globalJacobian.data()[csrFull_n_w_DofLoops.data()[off]]    -= dFm[2];
+            globalJacobian.data()[csrFull_n_n_DofLoops.data()[off]]    -= dFm[3];
+            globalJacobian.data()[csrFull_w_w_DofLoops.data()[off_ii]] += mwi * dFm[0];
+            globalJacobian.data()[csrFull_w_n_DofLoops.data()[off_ii]] += mwi * dFm[1];
+            globalJacobian.data()[csrFull_w_w_DofLoops.data()[off]]    += mwi * dFm[2];
+            globalJacobian.data()[csrFull_w_n_DofLoops.data()[off]]    += mwi * dFm[3];
           }
         }
       }
@@ -5703,10 +5970,11 @@ inline void exteriorNumericalFlux2(const double &bc_flux, proteus_csr_index_t ro
     const int numDOFs_n_mm = static_cast<int>(u_dof_n.size());
     std::vector<double> rho_n_phi_mm(numDOFs_n_mm, 0.0);
     std::vector<double> ML_n_mm(numDOFs_n_mm, 0.0);
+    // The (z, z) block of the STAB=1/2 Jacobian is complete from the residual's
+    // edge loop (storage + fluxes, exact).  A unit mass M_ij/dt used to be added
+    // here wherever an entry was below 1e-14; that made Newton inexact (e.g. a
+    // horizontal brine edge, where dF/dz_j = 0 exactly) and is gone.
     for (proteus_index_t eN = 0; eN < nElements_global; eN++) {
-      double elementJacobian_n_n[nDOF_test_element][nDOF_trial_element];
-      for (int i = 0; i < nDOF_test_element; i++)
-        for (int j = 0; j < nDOF_trial_element; j++) { elementJacobian_n_n[i][j] = 0.0; }
       const int    mat_eN_mm = elementMaterialTypes.data()[eN];
       const double phi_eN_mm = thetaR.data()[mat_eN_mm] + thetaSR.data()[mat_eN_mm];
       const double alpha_eN_mm = alpha.data()[mat_eN_mm];
@@ -5728,19 +5996,6 @@ inline void exteriorNumericalFlux2(const double &bc_flux, proteus_csr_index_t ro
           const proteus_index_t gi     = u_l2g_n.data()[eN * nDOF_test_element + i];   // comp-1 DOF
           rho_n_phi_mm[gi] += phi_eN_mm * test_i * dV;   // pore volume PV_i
           ML_n_mm[gi]      += test_i * dV;
-          for (int j = 0; j < nDOF_trial_element; j++) {
-            const double trial_j = u_trial_ref.data()[k * nDOF_trial_element + j];
-            elementJacobian_n_n[i][j] += (test_i * trial_j * dV) / dt;
-          }
-        }
-      }
-      for (int i = 0; i < nDOF_test_element; i++) {
-        const proteus_index_t eN_i = eN * nDOF_test_element + i;
-        for (int j = 0; j < nDOF_trial_element; j++) {
-          const proteus_index_t eN_i_j = eN_i * nDOF_trial_element + j;
-          const proteus_csr_index_t full_offset = csrRowIndeces_n_n.data()[eN_i] + csrColumnOffsets_n_n.data()[eN_i_j];
-          if (std::fabs(globalJacobian.data()[full_offset]) < 1.0e-14)
-            globalJacobian.data()[full_offset] += elementJacobian_n_n[i][j];
         }
       }
     }

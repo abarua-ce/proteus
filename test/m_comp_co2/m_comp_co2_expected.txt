@@ -34,6 +34,10 @@
 #   peak               fct_*: max (z - z0) / jump at the end
 #   bound_excess       fct_*: max over frames of how far z leaves [z0, z_in or
 #                      z_slug], per jump
+#   z_err              diffusion: max|z - exact closed-column series| / jump at T
+#   z_vs_scheme        diffusion: max|z - the same discretization in 1-D (lumped
+#                      P1, backward Euler)| / jump at T
+#   z_spread           diffusion: (z - z0) / jump at y = 0.5 - sqrt(Dm T), at T
 #
 # case                  metric             expected      tolerance
 static                  p_dev              0.000000e+00  1.0e-6    # exact steady state: the residual vanishes at the initial iterate
@@ -42,9 +46,9 @@ hydrostatic             p_profile_dev      1.037510e+00  4.0       # flash rho_a
 hydrostatic             z_dev              1.104397e-07  9.0e-7    # p-dependent N in z = m/(phi N); keeps |z - 1e-5| < 10% of z
 hydrostatic             co2_drift          2.817809e-13  1.0e-8    # Newton stops at |r| = 1e-8; largest drift seen 7.5e-10
 hydrostatic             h2o_drift          5.471697e-16  1.0e-8    # as co2_drift
-segregation             co2_drift          1.260714e-10  1.0e-8    # as hydrostatic co2_drift
-segregation             h2o_drift          7.511559e-10  1.0e-8    # as hydrostatic co2_drift
-segregation             gas_centroid       6.134255e-01  0.2       # gas starts below y = 0.3 m (tanh half-width 0.04); > 0.4 m means it rose out of the band
+segregation             co2_drift          1.343524e-09  1.0e-8    # as hydrostatic co2_drift
+segregation             h2o_drift          1.108965e-08  1.0e-8    # as hydrostatic co2_drift
+segregation             gas_centroid       6.840971e-01  0.2       # gas starts below y = 0.3 m (tanh half-width 0.04); > 0.4 m means it rose out of the band
 open_top                p_dev              2.067965e+00  3.0       # as hydrostatic p_profile_dev, datum pinned; 5 Pa total
 open_top                z_dev              4.414322e-07  1.6e-6    # brine exchanged at the top changes N, hence z; < 20% of z
 open_top_stab2          p_dev              2.067964e+00  3.0       # as open_top
@@ -75,7 +79,7 @@ throughflow             co2_balance        0.000000e+00  1.0e-8    # as open_top
 throughflow             h2o_balance        0.000000e+00  1.0e-8    # as open_top_flux
 gas_vent                z_min              0.000000e+00  1.0e-12   # z never negative (positivity at z -> 0)
 gas_vent                gas_left           0.000000e+00  0.1       # < 10% of the initial free gas remains at 5e4 s
-gas_vent                co2_vented         -5.000000e-01 0.49      # CO2 inventory dropped by 1% to 99% (0 = nothing vented fails)
+gas_vent                co2_vented         2.208074e-02  1.1e-2    # CO2 out through the top / initial CO2 (0 = nothing vented fails); most free gas dissolves instead
 gas_vent                co2_balance        0.000000e+00  1.0e-8    # as open_top_flux
 gas_vent                h2o_balance        0.000000e+00  1.0e-8    # as open_top_flux
 fct_compatible          z_vs_off           0.000000e+00  1.0e-12   # uniform z: no antidiffusive flux, FCT on = off to round-off (2.6e-15; X(z) depends weakly on p)
@@ -101,6 +105,16 @@ fct_slug_implicit       peak               9.980000e-01  2.0e-2    # as fct_slug
 fct_slug_implicit       bound_excess       0.000000e+00  1.0e-2    # implicit bounds are approximate (alpha from the low-order state): 7.0e-3 measured
 fct_slug_implicit       co2_balance        0.000000e+00  1.0e-8    # as open_top_flux
 fct_slug_implicit       h2o_balance        0.000000e+00  1.0e-8    # as open_top_flux
+fct_slug_monolithic     l1                 6.674000e-01  5.0e-2    # monolithic convex limiting (bounds at the iterate), structured mesh; 7% of the value
+fct_slug_monolithic     peak               9.739000e-01  2.0e-2    # edge-wise bounds clip the peak a little more than Zalesak (0.995)
+fct_slug_monolithic     bound_excess       0.000000e+00  1.0e-8    # bounds hold at the converged solution (1e-15 measured; nl_atol_res 1e-11)
+fct_slug_monolithic     co2_balance        0.000000e+00  1.0e-8    # as open_top_flux
+fct_slug_monolithic     h2o_balance        0.000000e+00  1.0e-8    # as open_top_flux
+fct_slug_monolithic_lagged l1              6.690000e-01  5.0e-2    # MCL with the bounds of t^n; 7% of the value
+fct_slug_monolithic_lagged peak            9.748000e-01  2.0e-2    # as fct_slug_monolithic
+fct_slug_monolithic_lagged bound_excess    0.000000e+00  1.0e-8    # as fct_slug_monolithic (4e-17 measured)
+fct_slug_monolithic_lagged co2_balance     0.000000e+00  1.0e-8    # as open_top_flux
+fct_slug_monolithic_lagged h2o_balance     0.000000e+00  1.0e-8    # as open_top_flux
 fct_slug_unstructured   l1                 6.063000e-01  5.0e-2    # unstructured Delaunay mesh, h ~ 0.01 m (upwind 0.9845); 8% of the value
 fct_slug_unstructured   l1_ratio           6.160000e-01  8.0e-2    # FCT L1 at most 0.7 of upwind
 fct_slug_unstructured   peak               9.640000e-01  2.0e-2    # (upwind 0.71)
@@ -114,3 +128,11 @@ fct_rock_front          l1_ratio           5.243029e-01  7.5e-2    # FCT L1 at m
 fct_rock_front          bound_excess       0.000000e+00  1.0e-3    # semi-implicit bounds are exact; 1e-3 of the jump
 fct_rock_front          co2_balance        0.000000e+00  1.0e-6    # nl_atol_res 1e-9 on a ~1e-5 mol CO2 inventory: solver tolerance, not a leak (3.7e-8 measured)
 fct_rock_front          h2o_balance        0.000000e+00  1.0e-8    # as open_top_flux
+diffusion               z_err              7.328379e-04  1.0e-4    # max|z - exact series| / jump at T: backward-Euler error at dt = 200 s (refinement h/2, dt/4: 2.1e-4, 8.0e-5); a 1% error in Dm moves it by ~1e-3
+diffusion               z_vs_scheme        9.521000e-05  3.0e-5    # max|z - 1-D lumped-P1 backward-Euler scheme| / jump: no discretization error, only the rho_a(X) nonlinearity (4.7e-5 at h/2, h/4)
+diffusion               z_spread           7.608137e-01  2.0e-3    # (z - z0)/jump one diffusion length sqrt(Dm T) below the step; exact 1/2 + erf(1/2)/2 = 0.7603; Dm = 0 gives 1
+diffusion               co2_drift          0.000000e+00  1.0e-12   # closed column: round-off (6e-16 measured); the diffusive flux is antisymmetric edge by edge
+diffusion               h2o_drift          0.000000e+00  1.0e-12   # closed column: round-off (4e-16 measured); the H2O counter-flux is -F^D
+diffusion_stab0         z_err              7.333013e-04  1.0e-4    # as diffusion, Galerkin (STAB 0) path: vertex quadrature makes it the same lumped-P1 scheme (STAB 2: 7.328e-4)
+diffusion_stab0         z_vs_scheme        9.971848e-05  3.0e-5    # as diffusion (STAB 2: 9.52e-5); CO2/H2O conserved to 8e-16/3e-16 (checked offline: STAB 0 records no nodal totals)
+diffusion_stab0         z_spread           7.608142e-01  2.0e-3    # as diffusion

@@ -53,7 +53,7 @@ parallelPartitioningType = MeshParallelPartitioningTypes.node
 if CASE in REST_CASES:
     # Regular triangular mesh on the box.
     nnx = 41 if CASE == "slug" else 5
-    nny = 61 if CASE in ("segregation", "gas_vent") else 41
+    nny = {"segregation": 61, "gas_vent": 61, "diffusion": 81}.get(CASE, 41)
     # (DT [s], T [s], nDTout): a transient that must decay or move gets the
     # smaller DT; the exact rest states hold at 1e3 s.
     DT, T, nDTout = {
@@ -72,13 +72,17 @@ if CASE in REST_CASES:
         # slug: h = 0.01 m, |v| = 4.7e-5 m/s -> dt = 45 s is Courant ~0.2; the square
         # moves 0.15 m in x and in y (centre 0.1 -> 0.25) in 4.5e3 s.
         "slug":           (4.5e1, 4.5e3, 100),   # dt = 45 s (one step per output)
+        # diffusion: h = 0.0125 m, dt = T / nDTout = 200 s (the controller steps once
+        # per output interval, so nDTout sets dt; Dm dt / h^2 = 1.3); Dm T = 0.02 m^2,
+        # so the step spreads ~0.14 m.
+        "diffusion":      (2.0e2, 2.0e4, 100),
     }[CASE]
     nonlinearIterationsFloor = 7
     nonlinearIterationsCeil = 14
-    dtNLgrowFactor = 1.0 if CASE in ("front", "slug") else 1.2
+    dtNLgrowFactor = 1.0 if CASE in ("front", "slug", "diffusion") else 1.2
     useInitialGuessPredictor = True
     nl_atol_res = 1.0e-8
-    if CASE in THROUGH_CASES + ("slug",):
+    if CASE in THROUGH_CASES + ("slug", "diffusion"):
         # Small CO2 inventory (0.02 mol): the per-step CO2 balance is dt * sum of the
         # CO2 residual Newton stops at, and the residual norm is dominated by the H2O
         # rows.  In brine the flash is exact (X = z), the step is nearly linear and
@@ -91,6 +95,11 @@ if CASE in REST_CASES:
         nonlinearSolverUNorm = ('component', 1)
         nl_rtol_du = 1.0e-6
         nl_atol_du = 1.0e-16
+    if CASE == "gas_vent":
+        # The per-step balance is dt * the residual Newton stops at: 1e-8 gives
+        # 2e-8 of the inventory.  The two-phase steps do not reach the 1e-11 of the
+        # brine-only cases above (the run stops at t ~ 2e3 s), so 1e-9 (balance 4e-9).
+        nl_atol_res = 1.0e-9
     maxLineSearches = 5
 else:
     # rock_column: first step DT = 1 s (default_n), outputs every 300 s.

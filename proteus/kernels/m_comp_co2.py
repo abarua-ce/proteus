@@ -36,6 +36,7 @@ class ThetaScheme(TimeIntegration.BackwardEuler):
             u_dof_n_old = getattr(self.transport, 'u_dof_n_old', None)
             if u_dof_n_old is not None:
                 u_dof_n_old[:] = self.transport.u[1].dof          # gas (S_n)
+                self.transport._psi_n_stale = True   # z smoothness gate follows z^n
 class RKEV(TimeIntegration.SSP):
     from proteus import TimeIntegration
     """
@@ -256,17 +257,23 @@ class Coefficients(proteus.TransportCoefficients.TC_base):
                  DENSITY_MODEL=None,
                  # PSK constitutive model: 'VGM' (van Genuchten-Mualem) or 'BC' (Brooks-Corey-Burdine)
                  PSK_TYPE='VGM',
-                # FOR EDGE BASED EV
-                 STABILIZATION_TYPE='Implicit_FCT',
+                # 0 Galerkin (FE fluxes), 2 EntropyViscosity (edge-based upwind
+                # graph scheme; the default).  1 is unused; 3 (Implicit_FCT) raises.
+                 STABILIZATION_TYPE=2,
                  ENTROPY_TYPE=2,  # logarithmic
                  LUMPED_MASS_MATRIX=False,
                  MONOLITHIC=False,
                  VMS=0.0,
                  SC=0.0,
-                 FCT=True,
+                 FCT=False,
                  # 'semi-implicit' (low-order solve, then a limited correction of the
-                 # masses inverted to (p, z)) or 'implicit' (a second Newton solve with
-                 # the limited antidiffusive flux, alpha frozen); FCT_COMPOSITION.md
+                 # masses inverted to (p, z)), 'implicit' (a second Newton solve with
+                 # the limited antidiffusive flux, alpha frozen; FCT_COMPOSITION.md) or
+                 # 'monolithic' (monolithic convex limiting: the limited flux is part of
+                 # the residual, one Newton solve, bounds hold at its solution; the
+                 # bounds follow the Newton iterate) or 'monolithic-lagged' (the same
+                 # limited flux with the bounds of the old state t^n, constant in the
+                 # step, so the Jacobian is exact)
                  FCT_TYPE='semi-implicit',
                  num_fct_iter=1,
                  # Open-boundary two-point flux (m_comp_co2.NumericalFlux), STAB=0
@@ -384,8 +391,41 @@ class Coefficients(proteus.TransportCoefficients.TC_base):
                  # interface nodes; False -> the uniform closure everywhere
                  # (the kernel's slab flags are zeroed after the first call).
                  per_rock_ve=True,
+                 # Molecular diffusion of dissolved CO2 in the aqueous phase [m^2/s].
+                 # Effective value: any tortuosity factor is folded in.  Adds the
+                 # Fickian flux
+                 #   J_a^c = -phi S_a rho_a Dm grad X,   J_a^w = -J_a^c
+                 # to the CO2 and H2O balances (equal and opposite molar fluxes).
+                 # STAB=1/2 (edge graph):
+                 #   F_ij = G_ij Dbar_ij (X_j - X_i),  D = phi max(0, S_a) rho_a Dm,
+                 #   G_ij = max(0, -sum_e int grad N_j . grad N_i dV)  per rock,
+                 #   Dbar_ij from Dm_mean (below).
+                 # STAB=0 (Galerkin): J at each quadrature point with
+                 #   grad X = dX/dp grad p + dX/dz grad z.
+                 # No diffusive flux through any boundary face.  In two-phase cells
+                 # X = X_eq(p), so the flux there vanishes up to the p dependence
+                 # of X_eq.  0 (default) -> no diffusion, unchanged.
+                 Dm=0.0,
+                 # Face coefficient Dbar_ij of the STAB=1/2 diffusive flux:
+                 #   'water_upwind' (default): D of the node with the smaller X,
+                 #       which water diffuses out of.  Dbar = 0 when that node has
+                 #       no brine, so z <= 1 holds for any dt (co2brine_methodology_idp,
+                 #       Proposition 1); at a dissolving gas-brine contact it is the
+                 #       brine side's D.
+                 #   'arithmetic': (D_i + D_j)/2.  Positive when S_a = 0 at one end,
+                 #       so water can diffuse out of a gas-only node (z > 1).  For
+                 #       comparison only.
+                 # STAB=0 evaluates D at quadrature points and ignores this.
+                 Dm_mean='water_upwind',
                   ):
         self.VMS=VMS
+        self.Dm = float(Dm)
+        if self.Dm < 0.0:
+            raise ValueError("m_comp_co2: Dm must be >= 0, got %r" % (Dm,))
+        if Dm_mean not in ('water_upwind', 'arithmetic'):
+            raise ValueError("m_comp_co2: Dm_mean must be 'water_upwind' or "
+                             "'arithmetic', got %r" % (Dm_mean,))
+        self.Dm_mean = Dm_mean
         if density_model is None:
             density_model = DENSITY_MODEL
         self.density_model = density_model
@@ -548,7 +588,7 @@ class Coefficients(proteus.TransportCoefficients.TC_base):
 
             self.STABILIZATION_TYPE = stabilization_types[STABILIZATION_TYPE]
         except:
-            raise ValueError("STABILIZATION_TYPE must be one of "+str(stabilization_types.keys())+" not "+STABILIZATION_TYPE)
+            raise ValueError("STABILIZATION_TYPE must be one of "+str(stabilization_types.keys())+" not "+repr(STABILIZATION_TYPE))
 
         # PSK closure selector: 0 = VGM (van Genuchten-Mualem), 1 = BC (Brooks-Corey-Burdine).
         # The closure functions for both live in proteus/pskRelations.h, under
@@ -601,18 +641,21 @@ class Coefficients(proteus.TransportCoefficients.TC_base):
         # LevelModel.FCTStep, which corrects the CO2/H2O masses with the limited
         # aqueous-composition antidiffusion and inverts them to (p, z), then copies
         # every component back into Newton's unknowns (setFreeDOF).
-        # STABILIZATION_TYPE=2 only, and cE = 0 (the cE z-viscosity has no H2O
-        # counter-flux, so it would break the compatibility the scheme relies on).
+        # STABILIZATION_TYPE=2 only, and cE = 0 (the limiter supplies the
+        # stabilization; the cE z-viscosity would add a second one).
         self._fct_requested = bool(FCT)
         if self._fct_requested:
             if self.STABILIZATION_TYPE != 2:
                 raise ValueError("m_comp_co2: FCT=True needs STABILIZATION_TYPE=2")
             if cE != 0.0:
                 raise ValueError("m_comp_co2: FCT=True needs cE=0 (the cE z-viscosity is not compatible)")
-        self.FCT = self._fct_requested
-        if FCT_TYPE not in ('semi-implicit', 'implicit'):
-            raise ValueError("FCT_TYPE must be 'semi-implicit' or 'implicit', not %r" % (FCT_TYPE,))
+        if FCT_TYPE not in ('semi-implicit', 'implicit', 'monolithic', 'monolithic-lagged'):
+            raise ValueError("FCT_TYPE must be 'semi-implicit', 'implicit', 'monolithic' or "
+                             "'monolithic-lagged', not %r" % (FCT_TYPE,))
         self.FCT_TYPE = FCT_TYPE
+        # coefficients.FCT switches on the post-solve hook in Newton.solve; the
+        # monolithic limiter lives in the residual and needs no hook.
+        self.FCT = self._fct_requested and not FCT_TYPE.startswith('monolithic')
         if two_point_length < 0.0:
             raise ValueError("m_comp_co2: two_point_length must be >= 0, not %r" % (two_point_length,))
         self.two_point_length = float(two_point_length)
@@ -972,6 +1015,7 @@ class Coefficients(proteus.TransportCoefficients.TC_base):
         # write-back at FCTStep(component=1) (u_dof_n_old + scatter).
         if getattr(flow, 'u_dof_n_old', None) is not None:
             flow.u_dof_n_old[:] = flow.u[1].dof
+            flow._psi_n_stale = True
         flow._scatter_component_to_timeintegration(1)
 
         # TADR c nodal history: u_dof_old feeds the entropy/advection of the
@@ -3005,6 +3049,9 @@ class LevelModel(proteus.Transport.OneLevelTransport):
             # FCT bounds on the composition (FCTStep pass 1), per node
             self.fct_bmin           = np.zeros((n_n_,), 'd')
             self.fct_bmax           = np.zeros((n_n_,), 'd')
+            # z smoothness gate of the cE graph viscosity, per node (below)
+            self.psi_n              = np.ones((n_n_,), 'd')
+            self._psi_n_stale       = True
             self.min_m_bc_n = np.ones((n_n_,), 'd') *  1.0e10
             self.max_m_bc_n = np.ones((n_n_,), 'd') * -1.0e10
             self.bc_mask_n  = np.ones((n_n_,), 'd')
@@ -3279,6 +3326,49 @@ class LevelModel(proteus.Transport.OneLevelTransport):
                     self.bc_mask[dofN] = 0.0
         bc_mask_u = np.ones((self.nFreeDOF_global[0],), 'd')
         bc_mask_u[:] = self.bc_mask[self.freeDOFToNode_u]
+        # z smoothness gate psi_i = alpha_i^2, alpha_i = |sum_j (z_i - z_j)| / sum_j |z_i - z_j|
+        # over node i's stencil, at z^n, for the cE graph viscosity (STAB 1/2).  The
+        # edge viscosity uses max(psi_i, psi_j), so both ranks of a partition edge
+        # must see the same psi: a ghost row's stencil is incomplete, so ghosts take
+        # the owner's value.  Depends on z^n only: recomputed once per step
+        # (_psi_n_stale is set where u_dof_n_old is advanced), so the scatter is not
+        # repeated at every residual.
+        if self._psi_n_stale:
+            self._psi_n_stale = False
+            if (self.coefficients.STABILIZATION_TYPE in (1, 2)
+                    and self.coefficients.cE > 0.0):
+                _n = self.psi_n.shape[0]
+                _rows = np.repeat(np.arange(_n), np.diff(self.comp1_rowptr))
+                _d = self.u_dof_n_old[_rows] - self.u_dof_n_old[self.comp1_colind]   # diagonal: 0
+                _num = np.bincount(_rows, weights=_d, minlength=_n)
+                _den = np.bincount(_rows, weights=np.abs(_d), minlength=_n)
+                self.psi_n[:] = (np.abs(_num) / (_den + 1.0e-15))**2   # POWER_SMOOTHNESS_INDICATOR = 2
+                self._ghost_sync(1, self.psi_n)
+            else:
+                self.psi_n[:] = 1.0
+        # Monolithic convex limiting (FCT_TYPE='monolithic'): bounds of the limited
+        # composition bar states at this iterate, X^max/min over each node's stencil
+        # and z^n with the cap X_eq(p) - eps (kernel FCTStep pass 0).  A ghost node's
+        # stencil reaches other ranks, so its bounds come from its owner.
+        # 'monolithic-lagged': the same bounds from the old state (p^n, z^n), constant
+        # within the step, so the Jacobian (bounds frozen) is exact.
+        if self.coefficients._fct_requested and self.coefficients.FCT_TYPE.startswith('monolithic'):
+            _lag = self.coefficients.FCT_TYPE == 'monolithic-lagged'
+            a = cArgumentsDict.ArgumentsDict()
+            a["pass"] = 0
+            a["numDOFs_n"] = self.u[1].dof.shape[0]
+            a["immiscible"] = int(self.coefficients.immiscible)
+            a["T_C"] = self.coefficients.T_C
+            a["u_dof"] = self.u_dof_old if _lag else self.u[0].dof
+            a["u_dof_n"] = self.u_dof_n_old if _lag else self.u[1].dof
+            a["u_dof_n_old"] = self.u_dof_n_old
+            a["bc_mask"] = self.bc_mask
+            a["csrRowIndeces_n_DofLoops"] = self.comp1_rowptr
+            a["csrColumnOffsets_n_DofLoops"] = self.comp1_colind
+            a["fct_bmin"] = self.fct_bmin
+            a["fct_bmax"] = self.fct_bmax
+            self.m_comp_co2.FCTStep(a)
+            self._ghost_sync(1, self.fct_bmin, self.fct_bmax)
         degree_polynomial = 1
         try:
             degree_polynomial = self.u[0].femSpace.order
@@ -3335,6 +3425,8 @@ class LevelModel(proteus.Transport.OneLevelTransport):
         argsDict["S_gr"] = self.coefficients.S_gr_types
         argsDict["bc_Se_min"] = self.coefficients.bc_Se_min_types
         argsDict["mu_n"]    = self.coefficients.mu_n
+        argsDict["Dm"]      = self.coefficients.Dm
+        argsDict["Dm_upwind"] = int(self.coefficients.Dm_mean == 'water_upwind')
         argsDict["useMetrics"] = 0.0
         argsDict["alphaBDF"] = self.timeIntegration.alpha_bdf
         argsDict["lag_shockCapturing"] = 0
@@ -3572,7 +3664,14 @@ class LevelModel(proteus.Transport.OneLevelTransport):
         argsDict["MC_n"]                        = self.MC_n
         # FCT: the residual fills the limiter's antidiffusive fluxes
         # (dt_times_fH_minus_fL_n) and masses (mLow_n, mLow); see FCTStep.
-        argsDict["FCT_n"]                       = int(bool(self.coefficients._fct_requested))
+        _mcl = self.coefficients._fct_requested and self.coefficients.FCT_TYPE.startswith('monolithic')
+        argsDict["FCT_n"]                       = int(self.coefficients._fct_requested and not _mcl)
+        # Monolithic convex limiting: the limited composition flux in the residual,
+        # with the bounds of the current iterate (FCTStep pass 0 above).
+        argsDict["fct_mcl"]                     = int(_mcl)
+        argsDict["psi_n"]                       = self.psi_n
+        argsDict["fct_bmin"]                    = self.fct_bmin
+        argsDict["fct_bmax"]                    = self.fct_bmax
         # Implicit FCT: the second solve of a step adds alpha_ij f_ij(u).  A phase left
         # at 'final' by a failed second solve is reset when the step is retried (new t or dt).
         _impl = self.coefficients._fct_requested and self.coefficients.FCT_TYPE == 'implicit'
@@ -4044,6 +4143,8 @@ class LevelModel(proteus.Transport.OneLevelTransport):
         argsDict["S_gr"] = self.coefficients.S_gr_types
         argsDict["bc_Se_min"] = self.coefficients.bc_Se_min_types
         argsDict["mu_n"]    = self.coefficients.mu_n
+        argsDict["Dm"]      = self.coefficients.Dm
+        argsDict["Dm_upwind"] = int(self.coefficients.Dm_mean == 'water_upwind')
         argsDict["useMetrics"] = 0.0
         argsDict["alphaBDF"] = self.timeIntegration.alpha_bdf
         argsDict["lag_shockCapturing"] = 0
@@ -4201,6 +4302,8 @@ class LevelModel(proteus.Transport.OneLevelTransport):
         argsDict["S_gr"] = self.coefficients.S_gr_types
         argsDict["bc_Se_min"] = self.coefficients.bc_Se_min_types
         argsDict["mu_n"]    = self.coefficients.mu_n
+        argsDict["Dm"]      = self.coefficients.Dm
+        argsDict["Dm_upwind"] = int(self.coefficients.Dm_mean == 'water_upwind')
         # Per-rock closure (weights ghost-synced by getResidual, which runs first).
         argsDict["per_rock_closure"] = int(self.coefficients.per_rock_closure)
         argsDict["node_rock_W"] = self.node_rock_W
@@ -4648,6 +4751,15 @@ class LevelModel(proteus.Transport.OneLevelTransport):
         pass
     def calculateSolutionAtQuadrature(self):
         pass
+    def setInitialConditions(self, getInitialConditionsDict, T=0.0):
+        # NumericalSolution archives the initial condition before the first
+        # residual or step, so without this the frame-0 derived fields
+        # (Sg, X, c_brine) are the zeros they were allocated with.  Flash the
+        # initial (p, z) here so frame 0 shows the initial free gas.
+        proteus.Transport.OneLevelTransport.setInitialConditions(
+            self, getInitialConditionsDict, T)
+        self.calculateAuxiliaryQuantitiesAfterStep()
+
     def calculateAuxiliaryQuantitiesAfterStep(self):
         # Refresh the derived compositional fields (Sg, X, c_brine) from the
         # just-completed step's primary (p,z) so they archive consistently with

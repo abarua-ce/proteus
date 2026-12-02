@@ -39,6 +39,18 @@ proteus/kernels/OPEN_TOP_BOUNDARY.md), same column:
                   gradient (pore velocity 3.3e-5 m/s in x and in y): a square of
                   dissolved CO2 (z = 2e-4 in 1e-5) moves diagonally (2-D FCT test)
 
+Aqueous molecular diffusion (Coefficients Dm, STAB 2), same column:
+
+  diffusion       closed, no gravity, p uniform, single-phase brine with a step
+                  z = 2e-4 below y = 0.5 m and 1e-5 above, Dm = 1e-6 m^2/s
+                  (large, so the step spreads ~0.14 m in 2e4 s): z follows the
+                  closed-column heat-equation solution dz/dt = Dm d2z/dy2
+
+Option Dm: aqueous molecular diffusion [m^2/s]; 0 = case default (1e-6 for
+diffusion, off otherwise).  Option stab (rest cases): STABILIZATION_TYPE
+override, e.g. "case='diffusion' stab=0" runs the diffusion case through the
+Galerkin (STAB 0) path.
+
 Option fct=True (STAB 2 cases): semi-implicit composition FCT
 (proteus/kernels/FCT_COMPOSITION.md); it needs cE = 0, which it sets.
 
@@ -61,22 +73,31 @@ import numpy as np
 
 opts = Context.Options([
     ("case", "static", "static, hydrostatic, segregation, open_top, open_top_stab2, "
-                       "open_top_flux, throughflow, gas_vent, front, slug, rock_column, rock_front"),
+                       "open_top_flux, throughflow, gas_vent, front, slug, diffusion, "
+                       "rock_column, rock_front"),
+    ("Dm", 0.0, "aqueous molecular diffusion [m^2/s]; 0 = case default "
+                "(1e-6 for diffusion, off otherwise)"),
+    ("stab", -1, "rest cases: STABILIZATION_TYPE (0 or 2); -1 = case default"),
     ("per_rock_closure", True, "rock_column: per-rock nodal closure at rock interfaces"),
     ("one_rock", False, "rock_column: make the ESF layer C sand (no rock interfaces)"),
     ("T", 1800.0, "rock_column: end time [s]; outputs every 300 s"),
     ("fct", False, "rest cases (STAB 2): semi-implicit composition FCT (sets cE = 0)"),
     ("cE", 1.0, "rest cases: entropy-viscosity coefficient on z (FCT needs 0)"),
-    ("fct_type", "semi-implicit", "with fct: 'semi-implicit' or 'implicit' (FCT_COMPOSITION.md)"),
+    ("fct_type", "semi-implicit", "with fct: 'semi-implicit', 'implicit' (FCT_COMPOSITION.md), 'monolithic' or 'monolithic-lagged'"),
     ("mesh", "structured", "slug: 'structured' (41 x 41 nodes) or 'unstructured' (triangle, h ~ 0.01 m)"),
 ])
 CASE = opts.case
 OPEN_FLUX_CASES = ("open_top_flux", "throughflow", "gas_vent", "front", "slug")
 THROUGH_CASES = ("throughflow", "front")   # p-Dirichlet top and bottom, brine flows up
-REST_CASES = ("static", "hydrostatic", "segregation", "open_top", "open_top_stab2") + OPEN_FLUX_CASES
+REST_CASES = ("static", "hydrostatic", "segregation", "open_top", "open_top_stab2",
+              "diffusion") + OPEN_FLUX_CASES
 ROCK_CASES = ("rock_column", "rock_front")   # C sand / ESF / C sand strip, per-rock closure
 if CASE not in REST_CASES + ROCK_CASES:
     raise ValueError("unknown case {0!r}".format(CASE))
+NO_GRAVITY_CASES = ("static", "diffusion")
+DM_DIFFUSION = 1.0e-6        # diffusion case: Dm [m^2/s]
+Z_HI_DIFFUSION = 2.0e-4      # diffusion case: z below the step (single-phase brine)
+DM = opts.Dm if opts.Dm > 0.0 else (DM_DIFFUSION if CASE == "diffusion" else 0.0)
 
 nd = 2
 nLevels = 1
@@ -137,7 +158,7 @@ if CASE in REST_CASES:
         triangleOptions = "pq30Dena%.8f" % 5.0e-5   # no "A": one material (0)
     else:
         domain = Domain.RectangularDomain(L=(LX, LY), x=(0.0, 0.0), name="box")
-    gravity = np.array([0.0, 0.0] if CASE == "static" else [0.0, -G_MAG], 'd')
+    gravity = np.array([0.0, 0.0] if CASE in NO_GRAVITY_CASES else [0.0, -G_MAG], 'd')
 
     LevelModelType = m_comp_co2.LevelModel
     coefficients = m_comp_co2.Coefficients(
@@ -154,17 +175,20 @@ if CASE in REST_CASES:
         p_ref_n=0.0,
         PSK_TYPE='BC' if CASE == "hydrostatic" else 'VGM',
         diagonal_conductivity=True,
-        STABILIZATION_TYPE=0 if CASE in ("static", "open_top") else 2,
+        STABILIZATION_TYPE=(opts.stab if opts.stab >= 0
+                            else (0 if CASE in ("static", "open_top") else 2)),
         ENTROPY_TYPE=1,
         LUMPED_MASS_MATRIX=False,
         FCT=bool(opts.fct),
         FCT_TYPE=opts.fct_type,
         num_fct_iter=0,
-        cE=0.0 if opts.fct else opts.cE, uL=0.0, uR=1.0, cK=1.0,
+        # diffusion: no graph viscosity, so z spreads by Dm alone
+        cE=0.0 if (opts.fct or CASE == "diffusion") else opts.cE, uL=0.0, uR=1.0, cK=1.0,
         outputQuantDOFs=False,
         injection_ports=None,
         mu_n=MU_G / MU_W,
         reconstruct_velocity_rt0=False,
+        Dm=DM,
     )
 
     def p_hydro(y):
@@ -175,7 +199,7 @@ if CASE in REST_CASES:
 
     class IC_p:
         def uOfXT(self, x, t):
-            if CASE == "static":
+            if CASE in NO_GRAVITY_CASES:
                 return P_ATM
             if CASE in THROUGH_CASES:
                 return p_hydro(x[1]) + DP_THROUGH * (1.0 - x[1] / LY)   # steady profile
@@ -196,6 +220,13 @@ if CASE in REST_CASES:
             if CASE == "slug":
                 a, b = SLUG_BOX
                 return Z_SLUG if (a <= x[0] <= b and a <= x[1] <= b) else Z0
+            if CASE == "diffusion":
+                # step at mid-height; the node on it takes the mean, as the exact
+                # series does
+                y_s = 0.5 * LY
+                if abs(x[1] - y_s) < 1.0e-9:
+                    return 0.5 * (Z_HI_DIFFUSION + Z0)
+                return Z_HI_DIFFUSION if x[1] < y_s else Z0
             return Z0
 
     initialConditions = {0: IC_p(), 1: IC_z()}
@@ -354,6 +385,7 @@ else:
         mu_n=MU_G / MU_W,
         reconstruct_velocity_rt0=False,
         per_rock_closure=opts.per_rock_closure,
+        Dm=DM,
     )
 
     Y_GAS = 0.08             # top of the initial gas band [m], 0.02 m below the ESF

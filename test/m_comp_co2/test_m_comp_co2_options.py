@@ -44,7 +44,7 @@ def runs(tmp_path_factory):
     """Each option run once on the segregation column: {name: totals}."""
     out = {}
     options = {
-        "fct": dict(FCT=True, num_fct_iter=1),
+        "fct": dict(FCT=True, cE=0.0, num_fct_iter=1),   # FCT needs cE = 0
         "trapping": dict(S_gr_types=np.array([0.1])),
         "endpoint": dict(krn_end_types=np.array([0.5])),
         "inject_disk": dict(injection_ports=PORT),

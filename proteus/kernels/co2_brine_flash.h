@@ -66,6 +66,8 @@ struct FlashState {
     double dS_g_dp, dS_g_dz, dX_dp, dX_dz, dY_dp, dY_dz;
     double drho_a_dp, drho_a_dz, drho_g_dp, drho_g_dz;
     double d2S_g_dp2, d2S_g_dpdz, d2S_g_dz2;     // flash Hessian (capillary Jac)
+    double d2X_dp2, d2X_dpdz, d2X_dz2;           // Hessian of X (STAB=0 diffusion Jac)
+    double Xeq, dXeq_dp;   // CO2 solubility in brine at p (0 when immiscible)
     int phase;   // 0 aqueous, 1 two-phase, 2 gas
 };
 
@@ -128,6 +130,7 @@ inline FlashState flashPZ(double p_Pa, double z, double T_C,
     Jet2 z_jet = (z_in == z) ? Jet2::var_z(z) : Jet2::cst(z_in);
 
     Jet2 X, Y, rho_a, rho_g;
+    double Xeq_v = 0.0, dXeq_dp = 0.0;
     if (immiscible) {
         // No mutual solubility (Xeq=0, Yeq=1), constant densities: f_g = z and
         // the lever rule maps z -> S_g with all p-derivatives exactly zero, so
@@ -143,6 +146,7 @@ inline FlashState flashPZ(double p_Pa, double z, double T_C,
         Jet2 Xeq, yH2O, V_jet;
         _solubility_jet(T_C, pb_jet, liquid, Xeq, yH2O, V_jet);
         Jet2 Yeq = 1.0 - yH2O;
+        Xeq_v = Xeq.v;  dXeq_dp = Xeq.dp;
         rho_g = 1.0e6*recip(V_jet);
 
         // X = min(z, Xeq) = z - max(0, z - Xeq),  Y = max(z, Yeq) = z + max(0, Yeq - z)
@@ -169,6 +173,8 @@ inline FlashState flashPZ(double p_Pa, double z, double T_C,
     s.drho_a_dp = rho_a.dp; s.drho_a_dz = rho_a.dz;
     s.drho_g_dp = rho_g.dp; s.drho_g_dz = rho_g.dz;
     s.d2S_g_dp2 = S_g.dpp; s.d2S_g_dpdz = S_g.dpz; s.d2S_g_dz2 = S_g.dzz;
+    s.d2X_dp2 = X.dpp; s.d2X_dpdz = X.dpz; s.d2X_dz2 = X.dzz;
+    s.Xeq = Xeq_v; s.dXeq_dp = dXeq_dp;
     // phase 0 = exactly single-phase brine (f_g = 0, so X = z); 2 = all gas.
     s.phase = (f_g.v <= 0.0) ? 0 : (f_g.v >= 1.0 ? 2 : 1);
     return s;

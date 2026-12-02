@@ -20,12 +20,18 @@ open_top_flux     2       open     two-point open-boundary flux: at rest, z
 throughflow       2       open+    brine pushed up through the column: z ->
                           bottom   z_in, both components balance, outflow
                                    carries CO2 at the brine's composition
-gas_vent          2       open     free gas vents through the top: both
-                                   components balance, z >= 0, the gas leaves
+gas_vent          2       open     free gas leaves the column (part vents
+                                   through the top, most dissolves into the
+                                   undersaturated brine): both components
+                                   balance, z >= 0
 seal_holds      2       closed   per-rock closure on: the ESF holds the gas
                                    pool; interface S_g within the per-rock S_r
 seal_leaks_...    2       closed   closure off: the same gas crosses the ESF
 one_rock_...      2       closed   no rock interfaces: closure on == off
+diffusion         2, 0    closed   Dm = 1e-6, no gravity: a dissolved-CO2 step
+                                   follows the heat equation (exact series and
+                                   the 1-D scheme); CO2 and H2O conserved
+                                   (STAB 2 totals)
 ================  ======  =======  ==========================================
 
 Every checked number, its tolerance and the reason for the tolerance are in
@@ -453,8 +459,11 @@ class TestOpenBoundary:
             "z_min": min(0.0, min(f["z"][i].min() for i in frames)),
             # free gas left at the end, as a fraction of the initial free gas
             "gas_left": f["Sg0"][frames[-1]].sum() / sg0,
-            # CO2 left the column through the top
-            "co2_vented": (totals[-1, 1] - totals[0, 3]) / totals[0, 3],
+            # CO2 that left through the top, over the initial inventory.  Not the
+            # inventory change: the brine (z = 6e-4) is below X_eq at depth, so
+            # most of the gas dissolves, and saturated brine drawn in at the top
+            # to replace its volume brings in more CO2 than vents (+4% net).
+            "co2_vented": -(totals[:, 4] * totals[:, 6]).sum() / totals[0, 3],
         }
         metrics.update(_balances(totals))
         _check("gas_vent", metrics)
@@ -570,6 +579,17 @@ class TestFCT:
         on, totals = _run("case='slug' fct=True fct_type='implicit'", tmp_path, monkeypatch)
         _check("fct_slug_implicit", _fct_metrics(on, totals, "slug"))
 
+    def test_fct_slug_monolithic(self, tmp_path, monkeypatch):
+        # monolithic convex limiting: the limited flux in the residual, one Newton
+        # solve, bounds of the current iterate; they hold at the converged solution
+        on, totals = _run("case='slug' fct=True fct_type='monolithic'", tmp_path, monkeypatch)
+        _check("fct_slug_monolithic", _fct_metrics(on, totals, "slug"))
+
+    def test_fct_slug_monolithic_lagged(self, tmp_path, monkeypatch):
+        # the same with the bounds of t^n (constant in the step, exact Jacobian)
+        on, totals = _run("case='slug' fct=True fct_type='monolithic-lagged'", tmp_path, monkeypatch)
+        _check("fct_slug_monolithic_lagged", _fct_metrics(on, totals, "slug"))
+
     def test_fct_slug_unstructured(self, tmp_path, monkeypatch):
         _check("fct_slug_unstructured", self._sharpness(
             "slug", "case='slug' fct=True mesh='unstructured'",
@@ -604,6 +624,78 @@ class TestFCTPerRock:
         metrics = dict(runs["fct"])
         metrics["l1_ratio"] = runs["fct"]["l1"] / runs["up"]["l1"]
         _check("fct_rock_front", metrics)
+
+
+DM_DIFFUSION, Z_HI_DIFFUSION = 1.0e-6, 2.0e-4   # diffusion (m_comp_co2_p.py)
+
+
+def _diffusion_exact(y, t, nterms=400):
+    """Closed column [0, LY], z = Z_HI below LY/2 and Z0 above at t = 0, under
+    dz/dt = Dm d2z/dy2 with no-flux ends:
+      z = zbar + sum_n 2 dz sin(n pi/2)/(n pi) cos(n pi y/LY) exp(-(n pi/LY)^2 Dm t)."""
+    jump = Z_HI_DIFFUSION - Z0
+    z = np.full_like(y, 0.5 * (Z_HI_DIFFUSION + Z0))
+    for n in range(1, nterms + 1):
+        k = n * np.pi / LY
+        z += 2.0 * jump * np.sin(0.5 * n * np.pi) / (n * np.pi) \
+            * np.cos(k * y) * np.exp(-k * k * DM_DIFFUSION * t)
+    return z
+
+
+def _diffusion_scheme(y_nodes, dt, nsteps):
+    """The kernel's discretization of the same problem in 1-D: P1 on the node
+    rows, lumped mass, backward Euler, no-flux ends (natural boundary)."""
+    h = y_nodes[1] - y_nodes[0]
+    n = y_nodes.shape[0]
+    z = np.where(y_nodes < 0.5 * LY, Z_HI_DIFFUSION, Z0)
+    z[np.isclose(y_nodes, 0.5 * LY)] = 0.5 * (Z_HI_DIFFUSION + Z0)
+    ml = np.full(n, h)
+    ml[0] = ml[-1] = 0.5 * h
+    stiff = (np.diag(np.r_[1.0, np.full(n - 2, 2.0), 1.0]) - np.diag(np.ones(n - 1), 1)
+             - np.diag(np.ones(n - 1), -1)) / h
+    a = np.diag(ml / dt) + DM_DIFFUSION * stiff
+    for _ in range(nsteps):
+        z = np.linalg.solve(a, ml / dt * z)
+    return z
+
+
+T_DIFFUSION, DT_DIFFUSION = 2.0e4, 2.0e2   # diffusion (m_comp_co2_n.py): dt = T / nDTout
+
+
+class TestDiffusion:
+    """Aqueous molecular diffusion (Coefficients Dm) on the edge-graph (STAB 2) and
+    Galerkin (STAB 0) paths."""
+
+    @pytest.mark.parametrize("stab", [2, 0])
+    def test_diffusion(self, stab, tmp_path, monkeypatch):
+        # Single-phase brine at rest: X = z and S_a = 1, so the CO2 balance is
+        # d(phi rho_a z)/dt = div(phi rho_a Dm grad z), the heat equation up to
+        # the 2e-4 relative change of rho_a with X.  On this mesh with vertex
+        # quadrature both paths reduce to the same lumped-P1 scheme.
+        archive, totals = _run("case='diffusion' stab={0}".format(stab), tmp_path, monkeypatch)
+        y, frames, f = _fields(archive)
+        jump = Z_HI_DIFFUSION - Z0
+        z_end = f["z"][frames[-1]]
+        t_end, dt = T_DIFFUSION, DT_DIFFUSION
+        err = np.abs(z_end - _diffusion_exact(y, t_end)) / jump
+        y_rows = np.unique(np.round(y, 12))
+        z_scheme = np.interp(y, y_rows, _diffusion_scheme(y_rows, dt, int(round(t_end / dt))))
+        metrics = {
+            "z_err": err.max(),
+            # against the discrete scheme: no discretization error left, only the
+            # rho_a(X) nonlinearity (~5e-5 at every h and dt)
+            "z_vs_scheme": (np.abs(z_end - z_scheme) / jump).max(),
+            # the profile really spread: without Dm the step would stay a step
+            # (the value of the exact solution one diffusion length below the step)
+            "z_spread": (np.interp(0.5 - np.sqrt(DM_DIFFUSION * t_end),
+                                   np.sort(y), z_end[np.argsort(y)]) - Z0) / jump,
+        }
+        if stab == 2:
+            # the conserved nodal totals are recorded on the STAB=2 path only
+            metrics.update(_drifts(totals))
+            _check("diffusion", metrics)
+        else:
+            _check("diffusion_stab0", metrics)
 
 
 Z0_ROCK, Z_IN_ROCK = 1.0e-4, 3.0e-4      # rock_front (m_comp_co2_p.py)
