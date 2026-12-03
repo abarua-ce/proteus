@@ -283,6 +283,16 @@ class Coefficients(proteus.TransportCoefficients.TC_base):
                  # order with the Galerkin interior); 0 (default) keeps
                  # T_b = w 2 K_n / h_perp.  Use L of the order of the domain size.
                  two_point_length=0.0,
+                 # Strong z on the comp-1 Dirichlet DOFs (getDBC_z), the
+                 # forceStrongConditions way, for component 1 only: the dof is set to
+                 # z_BC(t^{n+1}) before the residual, its CO2 row is zeroed and its
+                 # Jacobian row is the identity.  p stays weak.  Set getDBC_z on the
+                 # inflow faces only (an outflow node would be pinned too).  The weak
+                 # inflow B_c = Q_b z_BC leaves an O(h) lag at those nodes under the
+                 # composition limiter (the node is an extremum of its stencil);
+                 # z_BC is in [0, X_eq], so the bounds hold.  The CO2 row's value is
+                 # booked as boundary inflow, so the CO2 balance still closes.
+                 forceStrongConditionsZ=False,
                  # FOR ENTROPY VISCOSITY
                  cE=1.0,
                  uL=0.0,
@@ -664,6 +674,7 @@ class Coefficients(proteus.TransportCoefficients.TC_base):
         self.uR = uR
         self.cK = cK
         self.forceStrongConditions = False
+        self.forceStrongConditionsZ = forceStrongConditionsZ
         self.cE = cE
         self.outputQuantDOFs = outputQuantDOFs
         #For seepage anb
@@ -2774,6 +2785,8 @@ class LevelModel(proteus.Transport.OneLevelTransport):
         if self.coefficients.forceStrongConditions:
             for cj in range(self.nc):
                 self.dirichletConditionsForceDOF[cj] = DOFBoundaryConditions(self.u[cj].femSpace,dofBoundaryConditionsSetterDict[cj],weakDirichletConditions=False)
+        elif self.coefficients.forceStrongConditionsZ and self.nc >= 2:
+            self.dirichletConditionsForceDOF[1] = DOFBoundaryConditions(self.u[1].femSpace,dofBoundaryConditionsSetterDict[1],weakDirichletConditions=False)
 
     def _build_component0_compact_csr(self, full_rowptr, full_colind):
         n_u = self.nFreeDOF_global[0]
@@ -2944,6 +2957,12 @@ class LevelModel(proteus.Transport.OneLevelTransport):
         a["fct_bmin"] = self.fct_bmin
         a["fct_bmax"] = self.fct_bmax
         self.m_comp_co2.FCTStep(a)
+        # strong z: a pinned node's value is data, not its row's result, so it
+        # does not limit the fluxes into it (its value is reset after the step)
+        if self.coefficients.forceStrongConditionsZ:
+            for dofN in list(self.dirichletConditionsForceDOF[1].DOFBoundaryConditionsDict.keys()):
+                self.Rpos_n[dofN] = 1.0
+                self.Rneg_n[dofN] = 1.0
         self._ghost_sync(1, self.Rpos_n, self.Rneg_n)
         if implicit:
             a = args(2)
@@ -2968,6 +2987,10 @@ class LevelModel(proteus.Transport.OneLevelTransport):
         self._ghost_sync(1, z_fct, self.mLow_n, self.mLow)
         self.u[0].dof[:] = p_fct
         self.u[1].dof[:] = z_fct
+        if self.coefficients.forceStrongConditionsZ:
+            for dofN, g in list(self.dirichletConditionsForceDOF[1].DOFBoundaryConditionsDict.items()):
+                self.u[1].dof[dofN] = g(self.dirichletConditionsForceDOF[1].DOFBoundaryPointDict[dofN],
+                                        self.timeIntegration.t)
         # The corrected p moved only to keep the corrected masses on the EOS (dissolved
         # CO2 swells nearly incompressible brine, ~2e4 Pa per 1e-5 in X); one solve
         # relaxes it.  The next Newton solve starts from p^L instead (getResidual).
@@ -3324,6 +3347,9 @@ class LevelModel(proteus.Transport.OneLevelTransport):
                     self.u[cj].dof[dofN] = g(self.dirichletConditionsForceDOF[cj].DOFBoundaryPointDict[dofN],self.timeIntegration.t)
                     self.u_dof_old[dofN] = self.u[cj].dof[dofN]
                     self.bc_mask[dofN] = 0.0
+        elif self.coefficients.forceStrongConditionsZ and self.nc >= 2:
+            for dofN,g in list(self.dirichletConditionsForceDOF[1].DOFBoundaryConditionsDict.items()):
+                self.u[1].dof[dofN] = g(self.dirichletConditionsForceDOF[1].DOFBoundaryPointDict[dofN],self.timeIntegration.t)
         bc_mask_u = np.ones((self.nFreeDOF_global[0],), 'd')
         bc_mask_u[:] = self.bc_mask[self.freeDOFToNode_u]
         # z smoothness gate psi_i = alpha_i^2, alpha_i = |sum_j (z_i - z_j)| / sum_j |z_i - z_j|
@@ -3368,6 +3394,15 @@ class LevelModel(proteus.Transport.OneLevelTransport):
             a["fct_bmin"] = self.fct_bmin
             a["fct_bmax"] = self.fct_bmax
             self.m_comp_co2.FCTStep(a)
+            # strong z: a pinned node's value is data, not the result of its row,
+            # so its bar states need no bound; z_BC(t^{n+1}) is outside its lagged
+            # [X^min, X^max] whenever the inflow data moves, and those bounds
+            # would clip the edge correction into its neighbour to zero (the
+            # neighbour then takes the upwind flux Q z_BC).
+            if self.coefficients.forceStrongConditionsZ:
+                for dofN in list(self.dirichletConditionsForceDOF[1].DOFBoundaryConditionsDict.keys()):
+                    self.fct_bmin[dofN] = 0.0
+                    self.fct_bmax[dofN] = 1.0
             self._ghost_sync(1, self.fct_bmin, self.fct_bmax)
         degree_polynomial = 1
         try:
@@ -3880,6 +3915,17 @@ class LevelModel(proteus.Transport.OneLevelTransport):
             for cj in range(len(self.dirichletConditionsForceDOF)):#
                 for dofN,g in list(self.dirichletConditionsForceDOF[cj].DOFBoundaryConditionsDict.items()):
                      r[self.offset[cj]+self.stride[cj]*dofN] = 0
+        elif self.coefficients.forceStrongConditionsZ and self.nc >= 2:
+            # The CO2 row's value is what the boundary supplies beyond the weak
+            # B_c; book it as boundary inflow so the CO2 balance still closes.
+            n_n_ = self.u[1].dof.shape[0]
+            for dofN in list(self.dirichletConditionsForceDOF[1].DOFBoundaryConditionsDict.keys()):
+                if self.boundary_flux_node is not None:
+                    self.boundary_flux_node[dofN] += r[self.offset[1]+self.stride[1]*dofN]
+                if self.gas_budget_node is not None and self.gas_budget_node.shape[0] >= 6 * n_n_:
+                    self.gas_budget_node[4 * n_n_ + dofN] -= r[self.offset[1]+self.stride[1]*dofN]
+                    self.gas_budget_node[5 * n_n_ + dofN] -= r[self.offset[1]+self.stride[1]*dofN]
+                r[self.offset[1]+self.stride[1]*dofN] = 0
         if self.stabilization:
             self.stabilization.accumulateSubgridMassHistory(self.q)
         logEvent("Global residual",level=9,data=r)
@@ -4394,6 +4440,18 @@ class LevelModel(proteus.Transport.OneLevelTransport):
         if self.coefficients.forceStrongConditions:
             for dofN in list(self.dirichletConditionsForceDOF[0].DOFBoundaryConditionsDict.keys()):
                 global_dofN = self.offset[0]+self.stride[0]*dofN
+                self.nzval[np.where(self.colind == global_dofN)] = 0.0 #column
+                self.nzval[self.rowptr[global_dofN]:self.rowptr[global_dofN+1]] = 0.0 #row
+                zeroRow=True
+                for i in range(self.rowptr[global_dofN],self.rowptr[global_dofN+1]):#row
+                    if (self.colind[i] == global_dofN):
+                        self.nzval[i] = 1.0
+                        zeroRow = False
+                if zeroRow:
+                    raise RuntimeError("Jacobian has a zero row because sparse matrix has no diagonal entry at row "+repr(global_dofN)+". You probably need add diagonal mass or reaction term")
+        elif self.coefficients.forceStrongConditionsZ and self.nc >= 2:
+            for dofN in list(self.dirichletConditionsForceDOF[1].DOFBoundaryConditionsDict.keys()):
+                global_dofN = self.offset[1]+self.stride[1]*dofN
                 self.nzval[np.where(self.colind == global_dofN)] = 0.0 #column
                 self.nzval[self.rowptr[global_dofN]:self.rowptr[global_dofN+1]] = 0.0 #row
                 zeroRow=True

@@ -1213,10 +1213,11 @@ inline void exteriorNumericalFlux2(const double &bc_flux, proteus_csr_index_t ro
     // interior element flux (~line 1152) and the STAB=2 boundary loop; every
     // saturation-dependent property is recomputed from the FLASH saturation
     // S_g(p,z). The surface term from div(F_1) by parts is +(F_1.n) N_i dS.
-    //   isDir_n     : F_1.n = consistent compositional flux
-    //                         + penalty*(z - z_BC)               [Nitsche]
-    //   not isDir_n : F_1.n = 0   (no-flow / closed -- no spurious boundary flux)
-    // so STAB=0 and STAB=2 now enforce identical compositional comp-1 BCs.
+    //   p-Dirichlet point : F_1.n = consistent compositional flux
+    //                         (+ penalty*(z - z_BC) where z is Dirichlet) [Nitsche]
+    //   other points      : F_1.n = the CO2 advective flux set there, or 0
+    // the same split as the H2O row (F_0.n + p penalty / prescribed flux), so
+    // both components cross a boundary together.
     // McWhorter-Sunada drives this via getDBC_z at the inlet (z_BC = z(S_n_BC)).
     // Jacobian is the matching (1,1)/(1,0) blocks in calculateJacobian.
     // ============================================================================
@@ -1288,12 +1289,20 @@ inline void exteriorNumericalFlux2(const double &bc_flux, proteus_csr_index_t ro
         ck.gradFromDOF(u_dof_n.data(), &u_l2g.data()[eN_nDOF_trial_element],
                        u_grad_trial_trace_b, grad_u_n_ext_b);
 
-        // With the two-point flux a p-Dirichlet point gets no Nitsche term (its face
-        // is open and was skipped, or it is a wall point of a face that is not open).
-        const int    isDir_n      = (twoPointBoundaryFlux && isDOFBoundary_u.data()[ebNE_kb])
-                                  ? 0 : isDOFBoundary_n.data()[ebNE_kb];
-        const double bc_u_n_ext_b = isDir_n * ebqe_bc_u_n_ext.data()[ebNE_kb]
-                                  + (1 - isDir_n) * u_n_ext_b;
+        // CO2 boundary term at this point, matching the H2O row (F_0.n plus the p
+        // penalty on p-Dirichlet points, the prescribed flux elsewhere):
+        //   p-Dirichlet point (weak path): the consistent flux F_1.n, so CO2 leaves
+        //     or enters with the phases, plus a Nitsche penalty toward z_BC where z
+        //     is Dirichlet too;
+        //   any other point: the CO2 advective flux set on it (0 if none).  A z_BC
+        //     there has no flow to carry it and is not applied: it used to add
+        //     F_1.n + penalty while the H2O flux was 0, a CO2 leak through a wall.
+        // With the two-point flux, open p-Dirichlet faces were skipped above; a
+        // p-Dirichlet point that reaches here is a wall point of a face that is
+        // not open, so it takes the prescribed flux (usually none).
+        const int    pDir_b       = !twoPointBoundaryFlux && isDOFBoundary_u.data()[ebNE_kb];
+        const int    isDir_n      = pDir_b && isDOFBoundary_n.data()[ebNE_kb];
+        const double bc_u_n_ext_b = isDir_n ? ebqe_bc_u_n_ext.data()[ebNE_kb] : u_n_ext_b;
 
         // ====================================================================
         // P3c boundary (STAB=0): compositional comp-1 (CO2) trace flux F_1.n.
@@ -1339,22 +1348,29 @@ inline void exteriorNumericalFlux2(const double &bc_flux, proteus_csr_index_t ro
           }
           F_n_dot_n += (fsb.rho_g*fsb.Y*ug + fsb.rho_a*fsb.X*ua) * normal_b[I];
         }
-        if (isDir_n) {
+        if (!pDir_b) {
+          // prescribed CO2 flux (outward), or no flow
+          F_n_dot_n = isAdvectiveFluxBoundary_n.data()[ebNE_kb]
+                    ? ebqe_bc_advectiveFlux_n_ext.data()[ebNE_kb] : 0.0;
+        } else if (isDir_n) {
           // IIPG penalty scaled by the local comp-1 diffusion magnitude a_n
           // (= rho_g*Y*krn/mu_n + rho_a*X*krw, times a representative K/mu_w).
           // The framework penalty is const/h, UNSCALED by the coefficient; for
           // comp-1 the ~1e4 molar density makes the bare penalty ~1e4x too weak
           // to enforce z=z_BC, so the inlet floats (the McWhorter-Sunada
           // convergence killer). Coefficient treated frozen in the Jacobian.
+          // a_n is the TOTAL molar mobility (no Y, X weights): the CO2 flux moves
+          // with z at the rate rho_alpha lambda_alpha, whatever the CO2 content.
+          // Weighted by X it was ~X ~ 1e-5 in brine (0 in CO2-free brine, and 0
+          // below S_gr when immiscible), so a z_BC inlet was never imposed.  For
+          // gas (Y ~ 1) it is unchanged.  k_rw and k_rn are never both 0.
           double Kw_rep = 0.0;
           for (int ii = 0; ii < nnz; ii++) Kw_rep = fmax(Kw_rep, fabs(KWs_eN[ii]));
-          const double a_n_scale = (fsb.rho_g*fsb.Y*KNr_b/mu_n
-                                  + fsb.rho_a*fsb.X*KWr_b) * Kw_rep;
+          const double a_n_scale = (fsb.rho_g*KNr_b/mu_n + fsb.rho_a*KWr_b) * Kw_rep;
           const double pen_eff = ebqe_penalty_ext.data()[ebNE_kb] * a_n_scale;
           F_n_dot_n += pen_eff * (u_n_ext_b - bc_u_n_ext_b);   // Nitsche, drives z->z_BC
-        } else {
-          F_n_dot_n = 0.0;                                     // no-flow
         }
+        // else: p-Dirichlet, z free -- the consistent flux F_1.n alone
 
         for (int i = 0; i < nDOF_test_element; i++) {
           const double test_i_dS = u_test_trace_ref.data()[
@@ -2382,8 +2398,10 @@ inline void exteriorNumericalFlux2(const double &bc_flux, proteus_csr_index_t ro
         ck.gradFromDOF(u_dof_n.data(), &u_l2g.data()[eN_nDOF_trial_element],
                        u_grad_trial_trace_b, grad_u_n_ext_b);
 
-        const int    isDir_n  = (twoPointBoundaryFlux && isDOFBoundary_u.data()[ebNE_kb])
-                              ? 0 : isDOFBoundary_n.data()[ebNE_kb];   // as the residual
+        // as the residual: consistent flux on p-Dirichlet points (weak path), plus
+        // the z penalty where z is Dirichlet too; elsewhere a prescribed flux (data)
+        const int    pDir_b   = !twoPointBoundaryFlux && isDOFBoundary_u.data()[ebNE_kb];
+        const int    isDir_n  = pDir_b && isDOFBoundary_n.data()[ebNE_kb];
         const double penalty  = ebqe_penalty_ext.data()[ebNE_kb];
 
         // ====================================================================
@@ -2464,10 +2482,11 @@ inline void exteriorNumericalFlux2(const double &bc_flux, proteus_csr_index_t ro
           Sval_z_b += (dAg_dz*ug_b[I] + Ag*dug_dz_b[I] + dAa_dz*ua_b[I] + Aa*dua_dz_b[I]) * normal_b[I];
         }
         // IIPG penalty scaled by the comp-1 diffusion magnitude a_n (frozen
-        // coefficient) -- MUST match the residual loop in calculateResidual.
+        // coefficient) -- MUST match the residual loop in calculateResidual:
+        // the total molar mobility, no Y, X weights.
         double Kw_rep = 0.0;
         for (int ii = 0; ii < nnz; ii++) Kw_rep = fmax(Kw_rep, fabs(KWs_eN[ii]));
-        const double a_n_scale = (Ag*KNr_b/mu_n + Aa*KWr_b) * Kw_rep;
+        const double a_n_scale = (fsb.rho_g*KNr_b/mu_n + fsb.rho_a*KWr_b) * Kw_rep;
         const double pen_eff = penalty * a_n_scale;
 
         for (int i = 0; i < nDOF_test_element; i++) {
@@ -2491,11 +2510,11 @@ inline void exteriorNumericalFlux2(const double &bc_flux, proteus_csr_index_t ro
             }
             double jac_nn = Sval_z_b * trial_j_b + Sgrad_z_b;
             double jac_nw = Sval_p_b * trial_j_b + Sgrad_p_b;
-            if (isDir_n) {
-              jac_nn += pen_eff * trial_j_b;
-            } else {
-              jac_nn = 0.0;
+            if (!pDir_b) {
+              jac_nn = 0.0;                 // prescribed flux or no flow: data
               jac_nw = 0.0;
+            } else if (isDir_n) {
+              jac_nn += pen_eff * trial_j_b;
             }
             elementJacobian_n_n_eb[i][j] += jac_nn * test_i_dS;
             elementJacobian_n_w_eb[i][j] += jac_nw * test_i_dS;
