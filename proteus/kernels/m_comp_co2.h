@@ -285,8 +285,9 @@ public:
     c.dlwa_dp = f.drho_a_dp*xw*kw + f.rho_a*dxw_dp*kw + f.rho_a*xw*kw_p;
     c.dlwa_dz = f.drho_a_dz*xw*kw + f.rho_a*dxw_dz*kw + f.rho_a*xw*kw_z;
     // Aqueous diffusion: X from the nodal flash, S_a = 1 - S (this rock's S),
-    // floored at 0: the capped branch of the per-rock closure can give S > 1,
-    // and a negative phi S_a rho_a would be a negative diffusion weight.
+    // floored at 0 (a guard: the capped branch of the per-rock closure keeps
+    // S <= 1 since 12-04, but a negative phi S_a rho_a would be a negative
+    // diffusion weight).
     c.X = f.X;  c.dX_dp = f.dX_dp;  c.dX_dz = f.dX_dz;
     const double Sa = 1.0 - c.S_g;
     if (Sa > 0.0) {
@@ -3464,11 +3465,31 @@ inline void exteriorNumericalFlux2(const double &bc_flux, proteus_csr_index_t ro
             const double om = thetaSR.data()[r] / (thetaR.data()[r] + thetaSR.data()[r]);
             double S_r, dS_dp, dS_dz;
             if (capped) {
-              // The kernel clamps S_e at 0, so this excess changes no k_r or
-              // p_c; spread it uniformly so sum_r W_ir S_r = W_i S_g still holds.
-              double h_hi = H(pi_top, dH);
-              S_r = om - h_hi / node_W[i];
-              dS_dp = f.dS_g_dp;  dS_dz = f.dS_g_dz;
+              // S_g > Sbar = sum_r W_ir om_r / W_i: every rock is at S_e = 0 and the
+              // excess comes out of the residual water, the same fraction eta in
+              // every rock (tex idp:eq:cap_spread):
+              //   S_r = om_r + eta (1 - om_r),  eta = (S_g - Sbar) / (1 - Sbar),
+              // so sum_r W_ir S_r = W_i S_g, 0 <= S_r <= 1, S_a,r = 0 in every rock
+              // at S_g = 1 (no water diffuses out of an all-gas node), and S_r = om_r
+              // at S_g = Sbar.  S_e stays clamped at 0: no k_r or p_c changes.
+              // 1 - Sbar >= S_g - Sbar > 0 on this branch (S_g <= 1); the guard
+              // covers S_wr = 0 in every rock (Sbar = 1, where only round-off in
+              // H(pi_top) can reach this branch; then S_r = om_r = 1 = S_g).
+              double Sbar = 0.0;
+              for (int rr = 0; rr < nRock; rr++)
+                if (Wi[rr] > 0.0)
+                  Sbar += Wi[rr] * thetaSR.data()[rr] / (thetaR.data()[rr] + thetaSR.data()[rr]);
+              Sbar /= node_W[i];
+              if (1.0 - Sbar > 1.0e-12) {
+                const double inv  = 1.0 / (1.0 - Sbar);
+                const double eta  = (f.S_g - Sbar) * inv;
+                const double deta = (1.0 - om) * inv;   // dS_r / dS_g
+                S_r   = om + eta * (1.0 - om);
+                dS_dp = deta * f.dS_g_dp;  dS_dz = deta * f.dS_g_dz;
+              } else {
+                S_r   = om;
+                dS_dp = 0.0;  dS_dz = 0.0;
+              }
             } else {
               double Se, dSe;
               if (node_ve[i]) {
