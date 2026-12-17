@@ -37,6 +37,10 @@ class ThetaScheme(TimeIntegration.BackwardEuler):
             if u_dof_n_old is not None:
                 u_dof_n_old[:] = self.transport.u[1].dof          # gas (S_n)
                 self.transport._psi_n_stale = True   # z smoothness gate follows z^n
+        # General MCL: the accepted state's bar states become the next step's bounds.
+        promote = getattr(self.transport, '_mcl_promote_bounds', None)
+        if promote is not None and getattr(self.transport, 'mcl_zbar_min', None) is not None:
+            promote()
 class RKEV(TimeIntegration.SSP):
     from proteus import TimeIntegration
     """
@@ -273,8 +277,18 @@ class Coefficients(proteus.TransportCoefficients.TC_base):
                  # the residual, one Newton solve, bounds hold at its solution; the
                  # bounds follow the Newton iterate) or 'monolithic-lagged' (the same
                  # limited flux with the bounds of the old state t^n, constant in the
-                 # step, so the Jacobian is exact)
+                 # step, so the Jacobian is exact) or 'monolithic-full' (general MCL,
+                 # GENERAL_MCL_IMPLEMENTATION.md: every edge slot in any phase state,
+                 # central k_r and phase composition, no gate and no x_eq cap; Kuzmin/GPS
+                 # bounds from the bar states of the current Newton iterate, a bounds pass
+                 # of the residual kernel before every residual, frozen in the Jacobian)
+                 # or 'monolithic-full-lagged' (the same with the bar states of the
+                 # accepted state t^n, promoted once per step; the first step is low order)
                  FCT_TYPE='semi-implicit',
+                 # with FCT_TYPE='monolithic-full': 'full' (raw flux of both the mobility
+                 # and the composition) or 'composition' (today's aqueous composition
+                 # flux only, for comparison with 'monolithic-lagged')
+                 mcl_part='full',
                  num_fct_iter=1,
                  # Open-boundary two-point flux (m_comp_co2.NumericalFlux), STAB=0
                  # and STAB=2: L [m] > 0 scales the transmissibility to the outside
@@ -426,12 +440,23 @@ class Coefficients(proteus.TransportCoefficients.TC_base):
                  #       so water can diffuse out of a gas-only node (z > 1).  For
                  #       comparison only.
                  # STAB=0 evaluates D at quadrature points and ignores this.
+                 # The choice also sets the gas flux (Dm_g): with 'water_upwind' it
+                 # uses D of the node with the larger Y, which CO2 diffuses out of.
                  Dm_mean='water_upwind',
+                 # Molecular diffusion in the gas phase [m^2/s] (effective value, like
+                 # Dm): J_g^c = -phi S_g rho_g Dm_g grad Y, J_g^w = -J_g^c, with
+                 # Y = max(z, Y_eq).  No boundary flux.  In two-phase cells
+                 # Y = Y_eq(p), and Y = 1 when immiscible, so it acts mainly where
+                 # the gas is undersaturated with water.  0 (default) -> off.
+                 Dm_g=0.0,
                   ):
         self.VMS=VMS
         self.Dm = float(Dm)
         if self.Dm < 0.0:
             raise ValueError("m_comp_co2: Dm must be >= 0, got %r" % (Dm,))
+        self.Dm_g = float(Dm_g)
+        if self.Dm_g < 0.0:
+            raise ValueError("m_comp_co2: Dm_g must be >= 0, got %r" % (Dm_g,))
         if Dm_mean not in ('water_upwind', 'arithmetic'):
             raise ValueError("m_comp_co2: Dm_mean must be 'water_upwind' or "
                              "'arithmetic', got %r" % (Dm_mean,))
@@ -659,10 +684,18 @@ class Coefficients(proteus.TransportCoefficients.TC_base):
                 raise ValueError("m_comp_co2: FCT=True needs STABILIZATION_TYPE=2")
             if cE != 0.0:
                 raise ValueError("m_comp_co2: FCT=True needs cE=0 (the cE z-viscosity is not compatible)")
-        if FCT_TYPE not in ('semi-implicit', 'implicit', 'monolithic', 'monolithic-lagged'):
-            raise ValueError("FCT_TYPE must be 'semi-implicit', 'implicit', 'monolithic' or "
-                             "'monolithic-lagged', not %r" % (FCT_TYPE,))
+        if FCT_TYPE not in ('semi-implicit', 'implicit', 'monolithic', 'monolithic-lagged',
+                            'monolithic-full', 'monolithic-full-lagged'):
+            raise ValueError("FCT_TYPE must be 'semi-implicit', 'implicit', 'monolithic', "
+                             "'monolithic-lagged', 'monolithic-full' or 'monolithic-full-lagged', "
+                             "not %r" % (FCT_TYPE,))
         self.FCT_TYPE = FCT_TYPE
+        if mcl_part not in ('full', 'composition'):
+            raise ValueError("mcl_part must be 'full' or 'composition', not %r" % (mcl_part,))
+        self.mcl_part = mcl_part
+        # general MCL: mcl_full (either variant) and where its bounds come from
+        self.mcl_full = FCT_TYPE in ('monolithic-full', 'monolithic-full-lagged')
+        self.mcl_bounds = 'lagged' if FCT_TYPE == 'monolithic-full-lagged' else 'iterate'
         # coefficients.FCT switches on the post-solve hook in Newton.solve; the
         # monolithic limiter lives in the residual and needs no hook.
         self.FCT = self._fct_requested and not FCT_TYPE.startswith('monolithic')
@@ -2893,6 +2926,36 @@ class LevelModel(proteus.Transport.OneLevelTransport):
             arr[:] = self.u[ci].dof
         self.u[ci].dof[:] = saved
 
+    def _mcl_promote_bounds(self):
+        """General MCL ('monolithic-full-lagged'): the lagged bounds of the next step.
+
+        Called once per accepted step (ThetaScheme.updateTimeHistory).  Newton's last
+        residual call was at the accepted state, so its exported extrema
+        (mcl_zbar_min/max: the node's own z and all its bar compositions) are the
+        bar states of the next step's old state.  Owners have complete rows; the
+        ghost sync copies them to the ghosts.  Bounds are clamped to [0, 1]; a
+        strong-z node gets [0, 1] (its value is data).
+        """
+        coef = self.coefficients
+        if not (coef._fct_requested and coef.mcl_full and coef.mcl_bounds == 'lagged'):
+            return
+        if self._mcl_export_state is None:      # no residual call since the last promotion
+            return
+        p_e, z_e = self._mcl_export_state
+        d = max(np.abs(p_e - self.u[0].dof).max(initial=0.0), np.abs(z_e - self.u[1].dof).max(initial=0.0))
+        if d > 0.0:
+            logEvent("m_comp_co2 monolithic-full: the last residual call was not at the accepted "
+                     "state (max |du| = %.3e); the lagged bounds come from that call" % d, level=1)
+        self._ghost_sync(1, self.mcl_zbar_min, self.mcl_zbar_max)
+        self.fct_bmin[:] = np.maximum(self.mcl_zbar_min, 0.0)
+        self.fct_bmax[:] = np.minimum(self.mcl_zbar_max, 1.0)
+        if coef.forceStrongConditionsZ:
+            for dofN in self.dirichletConditionsForceDOF[1].DOFBoundaryConditionsDict:
+                self.fct_bmin[dofN] = 0.0
+                self.fct_bmax[dofN] = 1.0
+        self.mcl_have_bounds = 1
+        self._mcl_export_state = None
+
     def FCTStep(self):
         """Composition FCT (FCT_COMPOSITION.md), called by the proteus FCT hook in
         Newton.solve after each converged solve, as Richards' FCT.
@@ -3011,6 +3074,27 @@ class LevelModel(proteus.Transport.OneLevelTransport):
         """
         Calculate the element residuals and add in to the global residual
         """
+        # General MCL with iterate bounds (FCT_TYPE='monolithic-full'):
+        # a bounds pass first, the same residual call with the correction off, which
+        # exports every node's bar-composition extrema at this iterate (its own z,
+        # edge slots, open faces, injection).  Owners have complete rows; the ghost
+        # sync copies them.  Bounds = those extrema and z^n, clamped to [0, 1]; a
+        # strong-z node gets [0, 1].  The real call below then limits with them.
+        coef = self.coefficients
+        if (coef._fct_requested and coef.mcl_full
+                and coef.mcl_bounds == 'iterate' and not getattr(self, '_mcl_in_bounds_pass', False)):
+            self._mcl_in_bounds_pass = True
+            try:
+                self.getResidual(u, np.zeros_like(r))
+            finally:
+                self._mcl_in_bounds_pass = False
+            self._ghost_sync(1, self.mcl_zbar_min, self.mcl_zbar_max)
+            self.fct_bmin[:] = np.maximum(np.minimum(self.mcl_zbar_min, self.u_dof_n_old), 0.0)
+            self.fct_bmax[:] = np.minimum(np.maximum(self.mcl_zbar_max, self.u_dof_n_old), 1.0)
+            if coef.forceStrongConditionsZ:
+                for dofN in self.dirichletConditionsForceDOF[1].DOFBoundaryConditionsDict:
+                    self.fct_bmin[dofN] = 0.0
+                    self.fct_bmax[dofN] = 1.0
         # FCT: the first residual after a corrected step (Newton's first iterate,
         # or the step controller's predictor) starts from that step's low-order
         # pressure p^L rather than the corrected p, which differs from it only by
@@ -3072,6 +3156,13 @@ class LevelModel(proteus.Transport.OneLevelTransport):
             # FCT bounds on the composition (FCTStep pass 1), per node
             self.fct_bmin           = np.zeros((n_n_,), 'd')
             self.fct_bmax           = np.zeros((n_n_,), 'd')
+            # General MCL ('monolithic-full[-lagged]'): per-node bar-composition extrema
+            # exported by every residual call, and whether lagged bounds exist yet
+            # (promoted once per accepted step, _mcl_promote_bounds).
+            self.mcl_zbar_min       = np.zeros((n_n_,), 'd')
+            self.mcl_zbar_max       = np.zeros((n_n_,), 'd')
+            self.mcl_have_bounds    = 0
+            self._mcl_export_state  = None
             # z smoothness gate of the cE graph viscosity, per node (below)
             self.psi_n              = np.ones((n_n_,), 'd')
             self._psi_n_stale       = True
@@ -3378,7 +3469,9 @@ class LevelModel(proteus.Transport.OneLevelTransport):
         # stencil reaches other ranks, so its bounds come from its owner.
         # 'monolithic-lagged': the same bounds from the old state (p^n, z^n), constant
         # within the step, so the Jacobian (bounds frozen) is exact.
-        if self.coefficients._fct_requested and self.coefficients.FCT_TYPE.startswith('monolithic'):
+        # 'monolithic-full[-lagged]' has no pass 0: its bar-state bounds come from a
+        # bounds pass (iterate) or are promoted once per accepted step (lagged).
+        if self.coefficients._fct_requested and self.coefficients.FCT_TYPE in ('monolithic', 'monolithic-lagged'):
             _lag = self.coefficients.FCT_TYPE == 'monolithic-lagged'
             a = cArgumentsDict.ArgumentsDict()
             a["pass"] = 0
@@ -3461,6 +3554,7 @@ class LevelModel(proteus.Transport.OneLevelTransport):
         argsDict["bc_Se_min"] = self.coefficients.bc_Se_min_types
         argsDict["mu_n"]    = self.coefficients.mu_n
         argsDict["Dm"]      = self.coefficients.Dm
+        argsDict["Dm_g"]    = self.coefficients.Dm_g
         argsDict["Dm_upwind"] = int(self.coefficients.Dm_mean == 'water_upwind')
         argsDict["useMetrics"] = 0.0
         argsDict["alphaBDF"] = self.timeIntegration.alpha_bdf
@@ -3703,7 +3797,20 @@ class LevelModel(proteus.Transport.OneLevelTransport):
         argsDict["FCT_n"]                       = int(self.coefficients._fct_requested and not _mcl)
         # Monolithic convex limiting: the limited composition flux in the residual,
         # with the bounds of the current iterate (FCTStep pass 0 above).
-        argsDict["fct_mcl"]                     = int(_mcl)
+        _full = _mcl and self.coefficients.mcl_full
+        argsDict["fct_mcl"]                     = 2 if _full else int(_mcl)
+        argsDict["mcl_part"]                    = 0 if self.coefficients.mcl_part == 'full' else 1
+        if getattr(self, '_mcl_in_bounds_pass', False):
+            argsDict["mcl_have_bounds"]         = 0      # bounds pass: export only
+        elif _full and self.coefficients.mcl_bounds == 'iterate':
+            argsDict["mcl_have_bounds"]         = 1      # bounds of this iterate (above)
+        else:
+            argsDict["mcl_have_bounds"]         = int(self.mcl_have_bounds)
+        argsDict["mcl_zbar_min"]                = self.mcl_zbar_min
+        argsDict["mcl_zbar_max"]                = self.mcl_zbar_max
+        if _full and self.coefficients.mcl_bounds == 'lagged':
+            # the state the exported extrema belong to (checked at promotion)
+            self._mcl_export_state = (self.u[0].dof.copy(), self.u[1].dof.copy())
         argsDict["psi_n"]                       = self.psi_n
         argsDict["fct_bmin"]                    = self.fct_bmin
         argsDict["fct_bmax"]                    = self.fct_bmax
@@ -4190,6 +4297,7 @@ class LevelModel(proteus.Transport.OneLevelTransport):
         argsDict["bc_Se_min"] = self.coefficients.bc_Se_min_types
         argsDict["mu_n"]    = self.coefficients.mu_n
         argsDict["Dm"]      = self.coefficients.Dm
+        argsDict["Dm_g"]    = self.coefficients.Dm_g
         argsDict["Dm_upwind"] = int(self.coefficients.Dm_mean == 'water_upwind')
         argsDict["useMetrics"] = 0.0
         argsDict["alphaBDF"] = self.timeIntegration.alpha_bdf
@@ -4349,6 +4457,7 @@ class LevelModel(proteus.Transport.OneLevelTransport):
         argsDict["bc_Se_min"] = self.coefficients.bc_Se_min_types
         argsDict["mu_n"]    = self.coefficients.mu_n
         argsDict["Dm"]      = self.coefficients.Dm
+        argsDict["Dm_g"]    = self.coefficients.Dm_g
         argsDict["Dm_upwind"] = int(self.coefficients.Dm_mean == 'water_upwind')
         # Per-rock closure (weights ghost-synced by getResidual, which runs first).
         argsDict["per_rock_closure"] = int(self.coefficients.per_rock_closure)

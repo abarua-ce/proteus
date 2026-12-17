@@ -83,7 +83,8 @@ opts = Context.Options([
     ("T", 1800.0, "rock_column: end time [s]; outputs every 300 s"),
     ("fct", False, "rest cases (STAB 2): semi-implicit composition FCT (sets cE = 0)"),
     ("cE", 1.0, "rest cases: entropy-viscosity coefficient on z (FCT needs 0)"),
-    ("fct_type", "semi-implicit", "with fct: 'semi-implicit', 'implicit' (FCT_COMPOSITION.md), 'monolithic' or 'monolithic-lagged'"),
+    ("fct_type", "semi-implicit", "with fct: 'semi-implicit', 'implicit' (FCT_COMPOSITION.md), 'monolithic', 'monolithic-lagged', 'monolithic-full' or 'monolithic-full-lagged'"),
+    ("mcl_part", "full", "with fct_type='monolithic-full[-lagged]': 'full' or 'composition' (GENERAL_MCL_IMPLEMENTATION.md)"),
     ("mesh", "structured", "slug: 'structured' (41 x 41 nodes) or 'unstructured' (triangle, h ~ 0.01 m)"),
 ])
 CASE = opts.case
@@ -181,6 +182,7 @@ if CASE in REST_CASES:
         LUMPED_MASS_MATRIX=False,
         FCT=bool(opts.fct),
         FCT_TYPE=opts.fct_type,
+        mcl_part=opts.mcl_part,
         num_fct_iter=0,
         # diffusion: no graph viscosity, so z spreads by Dm alone
         cE=0.0 if (opts.fct or CASE == "diffusion") else opts.cE, uL=0.0, uR=1.0, cK=1.0,
@@ -376,6 +378,7 @@ else:
         LUMPED_MASS_MATRIX=False,
         FCT=bool(opts.fct),
         FCT_TYPE=opts.fct_type,
+        mcl_part=opts.mcl_part,
         num_fct_iter=0,
         cE=0.0, uL=0.0, uR=1.0, cK=1.0,
         outputQuantDOFs=False,

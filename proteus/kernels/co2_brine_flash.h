@@ -67,6 +67,7 @@ struct FlashState {
     double drho_a_dp, drho_a_dz, drho_g_dp, drho_g_dz;
     double d2S_g_dp2, d2S_g_dpdz, d2S_g_dz2;     // flash Hessian (capillary Jac)
     double d2X_dp2, d2X_dpdz, d2X_dz2;           // Hessian of X (STAB=0 diffusion Jac)
+    double d2Y_dp2, d2Y_dpdz, d2Y_dz2;           // Hessian of Y (STAB=0 gas diffusion Jac)
     double Xeq, dXeq_dp;   // CO2 solubility in brine at p (0 when immiscible)
     int phase;   // 0 aqueous, 1 two-phase, 2 gas
 };
@@ -174,6 +175,7 @@ inline FlashState flashPZ(double p_Pa, double z, double T_C,
     s.drho_g_dp = rho_g.dp; s.drho_g_dz = rho_g.dz;
     s.d2S_g_dp2 = S_g.dpp; s.d2S_g_dpdz = S_g.dpz; s.d2S_g_dz2 = S_g.dzz;
     s.d2X_dp2 = X.dpp; s.d2X_dpdz = X.dpz; s.d2X_dz2 = X.dzz;
+    s.d2Y_dp2 = Y.dpp; s.d2Y_dpdz = Y.dpz; s.d2Y_dz2 = Y.dzz;
     s.Xeq = Xeq_v; s.dXeq_dp = dXeq_dp;
     // phase 0 = exactly single-phase brine (f_g = 0, so X = z); 2 = all gas.
     s.phase = (f_g.v <= 0.0) ? 0 : (f_g.v >= 1.0 ? 2 : 1);
